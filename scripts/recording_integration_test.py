@@ -15,7 +15,7 @@ Profiles keep ordinary smoke tests separate from targeted regression tests:
 - full: restart coverage for selected modes plus input-device switching
 
 Output-device switching is intentionally outside the product regression scope.
-System-audio profiles still play a test tone and verify that the recording file
+System-audio profiles still play a spoken test clip and verify that the recording file
 contains audible system audio.
 
 The script drives the installed app through the global recording hotkey, then
@@ -772,9 +772,29 @@ def assert_audio_file(
                 )
 
 
+SYSTEM_AUDIO_PROMPT_TEXT = (
+    "现在测试系统声音录音。这段语音由电脑播放，用来确认系统声音录进了文件，不需要理会。"
+)
+
+
 def generate_tone(tone_path: Path, duration: float) -> None:
+    """Write the system-audio test clip: a spoken notice instead of a sine tone.
+
+    The speech is looped to fill the whole duration so the system segment of the
+    recording stays audible from start to end.
+    """
     if tone_path.exists():
         return
+    spoken_path = tone_path.with_suffix(".aiff")
+    for voice_args in (["-v", "Tingting"], []):
+        proc = run(
+            ["say", *voice_args, "-o", str(spoken_path), SYSTEM_AUDIO_PROMPT_TEXT],
+            check=False,
+        )
+        if proc.returncode == 0 and spoken_path.exists():
+            break
+    else:
+        raise RuntimeError("say could not synthesize the system-audio test clip")
     run(
         [
             "ffmpeg",
@@ -782,12 +802,16 @@ def generate_tone(tone_path: Path, duration: float) -> None:
             "-loglevel",
             "error",
             "-y",
-            "-f",
-            "lavfi",
+            "-stream_loop",
+            "-1",
             "-i",
-            f"sine=frequency=880:duration={duration:.1f}:sample_rate=48000",
-            "-af",
-            "volume=0.85",
+            str(spoken_path),
+            "-t",
+            f"{duration:.1f}",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
             "-c:a",
             "pcm_s16le",
             str(tone_path),

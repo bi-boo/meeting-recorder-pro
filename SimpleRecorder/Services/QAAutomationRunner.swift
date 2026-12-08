@@ -967,14 +967,31 @@ final class QAAutomationRunner {
 
     private func playSystemAudioPrompt(_ label: String) {
         let url = fileManager.temporaryDirectory.appendingPathComponent(
-            "meeting-recorder-qa-tone.wav")
+            "meeting-recorder-qa-prompt.aiff")
 
         do {
-            try writeToneFile(to: url)
+            try writeSpokenPrompt(spokenPromptText(for: label), to: url)
             playAudioPrompts([url], label: label, volume: 0.8)
         } catch {
-            LogManager.shared.warning("QA 测试音播放失败 | 场景: \(label), 错误: \(error.localizedDescription)")
+            LogManager.shared.warning("QA 测试语音播放失败 | 场景: \(label), 错误: \(error.localizedDescription)")
         }
+    }
+
+    /// 测试时播放的语音说明当前在测什么，听的人能知道进行到哪一步。
+    private func spokenPromptText(for label: String) -> String {
+        let subject: String
+        if label.contains("paused") {
+            subject = "暂停期间中断后续录"
+        } else if label.contains("interruption") {
+            subject = label.contains("mixed") ? "混合模式中断后续录" : "系统声音中断后续录"
+        } else if label.contains("mixed") {
+            subject = "麦克风加系统声音"
+        } else if label.contains("system-audio") {
+            subject = "仅系统声音"
+        } else {
+            subject = "系统声音"
+        }
+        return "会议录音自动测试，\(subject)。"
     }
 
     private func playAudioPrompts(
@@ -1000,33 +1017,28 @@ final class QAAutomationRunner {
         }
     }
 
-    private func writeToneFile(to url: URL) throws {
-        let sampleRate = 48_000.0
-        let duration = 3.0
-        let frequency = 880.0
-        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-        let frameCount = AVAudioFrameCount(sampleRate * duration)
-        let file = try AVAudioFile(forWriting: url, settings: format.settings)
-
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
-            let channel = buffer.floatChannelData?[0]
-        else {
-            throw NSError(
-                domain: "QAAutomationRunner",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "无法创建 QA 测试音频缓冲"])
+    /// 用系统自带的语音合成把文字写成音频文件。优先用中文语音，没有安装时用系统默认语音。
+    private func writeSpokenPrompt(_ text: String, to url: URL) throws {
+        for voiceArguments in [["-v", "Tingting"], []] {
+            try? fileManager.removeItem(at: url)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+            process.arguments = voiceArguments + ["-o", url.path, text]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus == 0, fileManager.fileExists(atPath: url.path) {
+                return
+            }
         }
-
-        buffer.frameLength = frameCount
-        for index in 0..<Int(frameCount) {
-            let t = Double(index) / sampleRate
-            channel[index] = Float(0.35 * sin(2.0 * Double.pi * frequency * t))
-        }
-
-        try file.write(from: buffer)
+        throw NSError(
+            domain: "QAAutomationRunner",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "系统语音合成没有生成 QA 测试语音"])
     }
 
-    /// 系统声音场景会播放测试音，必须达到可听音量；麦克风场景无人说话，
+    /// 系统声音场景会播放测试语音，必须达到可听音量；麦克风场景无人说话，
     /// 只要求不是数字静音（采集链路断开时写出的全零数据），人声由真实录音集成测试验证。
     private func audioLevelRequirement(for source: AudioSource) -> QAAudioLevelRequirement {
         source == .microphone ? .nonSilent : .audible
