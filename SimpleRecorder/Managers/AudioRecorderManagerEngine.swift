@@ -50,22 +50,17 @@ extension AudioRecorderManager {
             return startMicrophoneRecording(at: recordingsPath)
         case .systemAudio, .both:
             // 系统音频模式：需要 async，使用 Task 启动
-            if #available(macOS 13.0, *) {
-                let startupGeneration = recordingStartupGeneration
-                Task { @MainActor in
-                    guard self.recordingState == .starting,
-                        self.recordingStartupGeneration == startupGeneration
-                    else { return }
-                    await self.startSystemAudioRecording(
-                        at: recordingsPath,
-                        startupGeneration: startupGeneration
-                    )
-                }
-                return true
-            } else {
-                // 降级到麦克风
-                return startMicrophoneRecording(at: recordingsPath)
+            let startupGeneration = recordingStartupGeneration
+            Task { @MainActor in
+                guard self.recordingState == .starting,
+                    self.recordingStartupGeneration == startupGeneration
+                else { return }
+                await self.startSystemAudioRecording(
+                    at: recordingsPath,
+                    startupGeneration: startupGeneration
+                )
             }
+            return true
         }
     }
 
@@ -157,7 +152,6 @@ extension AudioRecorderManager {
     }
 
     // MARK: - 系统音频录音启动（异步）
-    @available(macOS 13.0, *)
     @MainActor
     func startSystemAudioRecording(at recordingsPath: URL, startupGeneration: Int) async {
         guard recordingState == .starting,
@@ -433,7 +427,7 @@ extension AudioRecorderManager {
                 preserveSystemAudioCapture: canReuseSystemAudioCapture)
             if currentAudioSource == .microphone {
                 try setupMicrophoneOnlyRecording()
-            } else if #available(macOS 13.0, *) {
+            } else {
                 try await setupMixedRecording(
                     startupGeneration: generation,
                     reuseSystemAudioCapture: canReuseSystemAudioCapture
@@ -808,7 +802,7 @@ extension AudioRecorderManager {
         }
 
         let discoverySession = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInMicrophone, .externalUnknown],
+            deviceTypes: [.microphone, .external],
             mediaType: .audio,
             position: .unspecified
         )

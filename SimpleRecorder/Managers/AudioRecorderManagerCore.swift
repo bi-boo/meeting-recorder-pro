@@ -614,134 +614,63 @@ class AudioRecorderManager: NSObject, ObservableObject {
         let currentInput = assetWriterInput
 
         // 2. 在写入队列中执行收尾操作，确保所有 pending 的 append 都已完成
-        writingQueue.async { [weak self] in
+        finalizeWriter(
+            currentWriter,
+            input: currentInput,
+            outputURL: outputURL,
+            missingWriterMessage: "录音写入器意外丢失，已保留独立恢复记录和现有文件，请勿删除文件名带 ing 的录音。",
+            onFailure: {}
+        ) { [weak self] finalURL, writer in
             guard let self = self else { return }
-            guard let currentWriter = currentWriter else {
-                DispatchQueue.main.async {
-                    if let path = self.currentRecordingURL?.path
-                        ?? UserDefaults.standard.string(forKey: self.recordingFilePathKey)
-                    {
-                        self.archiveFailedRecordingRecovery(path: path)
-                    }
-                    self.clearRecordingState()
-                    self.recordingState = .idle
-                    self.isWriterStarted = false
-                    self.isHandlingInterruption = false
-                    self.assetWriter = nil
-                    self.assetWriterInput = nil
-                    self.currentRecordingURL = nil
-                    self.recordingDeviceID = nil
-                    self.recordingDeviceName = nil
-                    self.recordingInputSampleRate = nil
-                    self.recordingInputChannelCount = nil
-                    self.activeInputDeviceID = nil
-                    self.activeInputDeviceName = nil
-                    self.engineConfigurationEvaluationWorkItem?.cancel()
-                    self.engineConfigurationEvaluationWorkItem = nil
-                    self.engineConfigurationEvaluationGeneration += 1
-                    self.engineConfigurationRecoveryAttempts = 0
-                    self.releaseSleepPrevention()
-                    LogManager.shared.endRecordingSession()
-                    self.showRecordingSaveFailedAlert(
-                        message: "录音写入器意外丢失，已保留独立恢复记录和现有文件，请勿删除文件名带 ing 的录音。")
-                    NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
-                }
-                return
+            self.recordingState = .idle
+            self.clearRecordingState()
+            LogManager.shared.endRecordingSession()
+
+            let fileSize =
+                ((try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size])
+                    as? NSNumber)?.int64Value ?? 0
+            let fileSizeMB = Double(fileSize) / (1024 * 1024)
+            LogManager.shared.info(
+                "录音已保存 | 时长: \(String(format: "%.1f", finalDuration))s, 文件大小: \(String(format: "%.2f", fileSizeMB))MB, 路径: \(finalURL.path)"
+            )
+
+            // 如果是因为达到上限停止的，给予弹窗提示
+            if self.isAutoStoppedByLimit {
+                self.showRecordingLimitReachedAlert(duration: finalDuration)
+                self.isAutoStoppedByLimit = false
             }
 
-            currentInput?.markAsFinished()
-            LogManager.shared.debug("写入队列已接收停止指令，正在固化文件...")
+            let shouldOpenFolder = AppSettings.shared.openFolderAfterRecording
 
-            currentWriter.finishWriting { [weak self] in
-                guard let self = self else { return }
-
-                DispatchQueue.main.async {
-                    guard currentWriter.status == .completed, let url = outputURL else {
-                        let message = currentWriter.error?.localizedDescription
-                            ?? "写入器未正常完成（状态码：\(currentWriter.status.rawValue)）"
-                        self.completeFailedWriterFinalization(
-                            writer: currentWriter,
-                            input: currentInput,
-                            message: message
-                        )
-                        return
-                    }
-
-                    self.validateFinalizedRecording(at: url) { result in
-                        switch result {
-                        case .success:
-                            let finalURL = self.renameToFinalFormat(url: url)
-                            guard RecordingFinalizationPolicy.shouldClearRecoveryState(
-                                writerCompleted: currentWriter.status == .completed,
-                                mediaValidationSucceeded: true,
-                                finalFileExists: FileManager.default.fileExists(atPath: finalURL.path)
-                            ) else {
-                                self.completeFailedWriterFinalization(
-                                    writer: currentWriter,
-                                    input: currentInput,
-                                    message: "验证后的录音在重命名阶段丢失"
-                                )
-                                return
-                            }
-                            self.recordingState = .idle
-                            self.clearRecordingState()
-                            LogManager.shared.endRecordingSession()
-
-                            let fileSize =
-                                ((try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size])
-                                    as? NSNumber)?.int64Value ?? 0
-                            let fileSizeMB = Double(fileSize) / (1024 * 1024)
-                            LogManager.shared.info(
-                                "录音已保存 | 时长: \(String(format: "%.1f", finalDuration))s, 文件大小: \(String(format: "%.2f", fileSizeMB))MB, 路径: \(finalURL.path)"
-                            )
-
-                        // 如果是因为达到上限停止的，给予弹窗提示
-                            if self.isAutoStoppedByLimit {
-                                self.showRecordingLimitReachedAlert(duration: finalDuration)
-                                self.isAutoStoppedByLimit = false
-                            }
-
-                            let shouldOpenFolder = AppSettings.shared.openFolderAfterRecording
-
-                        // 检查是否需要转换为 MP3。转码延迟到当前收尾闭包返回后启动，
-                        // 确保 AVAssetWriter 已释放刚写完的 M4A 文件。
-                            if AppSettings.shared.outputFormat == .mp3 && MP3Encoder.isEncodingAvailable {
-                                self.beginOutputFinalization()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                                    guard let self = self else { return }
-                                    self.convertToMP3(from: finalURL) { mp3URL in
-                                        if shouldOpenFolder {
-                                            if let mp3URL = mp3URL {
-                                                NSWorkspace.shared.activateFileViewerSelecting([mp3URL])
-                                            } else {
-                                                NSWorkspace.shared.activateFileViewerSelecting([finalURL])
-                                            }
-                                        }
-                                        if mp3URL == nil {
-                                            self.showMP3ConversionFailedAlert(m4aURL: finalURL)
-                                        }
-                                        self.endOutputFinalization()
-                                    }
-                                }
+            // 检查是否需要转换为 MP3。转码延迟到当前收尾闭包返回后启动，
+            // 确保 AVAssetWriter 已释放刚写完的 M4A 文件。
+            if AppSettings.shared.outputFormat == .mp3 && MP3Encoder.isEncodingAvailable {
+                self.beginOutputFinalization()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    guard let self = self else { return }
+                    self.convertToMP3(from: finalURL) { mp3URL in
+                        if shouldOpenFolder {
+                            if let mp3URL = mp3URL {
+                                NSWorkspace.shared.activateFileViewerSelecting([mp3URL])
                             } else {
-                                if shouldOpenFolder {
-                                    NSWorkspace.shared.activateFileViewerSelecting([finalURL])
-                                }
+                                NSWorkspace.shared.activateFileViewerSelecting([finalURL])
                             }
-                            self.completeSuccessfulWriterCleanup(
-                                writer: currentWriter,
-                                input: currentInput
-                            )
-                        case .failure(let error):
-                            self.completeFailedWriterFinalization(
-                                writer: currentWriter,
-                                input: currentInput,
-                                message: error.localizedDescription
-                            )
                         }
+                        if mp3URL == nil {
+                            self.showMP3ConversionFailedAlert(m4aURL: finalURL)
+                        }
+                        self.endOutputFinalization()
                     }
                 }
+            } else {
+                if shouldOpenFolder {
+                    NSWorkspace.shared.activateFileViewerSelecting([finalURL])
+                }
             }
+            self.completeSuccessfulWriterCleanup(
+                writer: writer,
+                input: currentInput
+            )
         }
     }
 
@@ -935,56 +864,84 @@ class AudioRecorderManager: NSObject, ObservableObject {
         let currentWriter = assetWriter
         let currentInput = assetWriterInput
 
-        writingQueue.async { [weak self] in
-            guard let currentWriter = currentWriter else {
-                DispatchQueue.main.async {
-                    guard let self = self else { completion?(); return }
-                    if let path = self.currentRecordingURL?.path
-                        ?? UserDefaults.standard.string(forKey: self.recordingFilePathKey)
-                    {
-                        self.archiveFailedRecordingRecovery(path: path)
+        finalizeWriter(
+            currentWriter,
+            input: currentInput,
+            outputURL: outputURL,
+            missingWriterMessage: "录音写入器意外丢失，已保留独立恢复记录和现有文件。",
+            onFailure: { completion?() }
+        ) { [weak self] finalURL, writer in
+            guard let self = self else { completion?(); return }
+            let shouldConvertToMP3 = AppSettings.shared.outputFormat == .mp3
+                && MP3Encoder.isEncodingAvailable
+            // cleanup 会同步通知等待中的退出请求，必须先登记本次转码。
+            if shouldConvertToMP3 { self.beginOutputFinalization() }
+            self.recordingState = .idle
+            self.clearRecordingState()
+            LogManager.shared.info(
+                "录音已紧急保存并验证 | 文件: \(finalURL.lastPathComponent)")
+
+            LogManager.shared.endRecordingSession()
+            self.completeSuccessfulWriterCleanup(
+                writer: writer,
+                input: currentInput
+            )
+
+            let completeSave: () -> Void = {
+                completion?()
+            }
+
+            if shouldConvertToMP3 {
+                self.convertToMP3(from: finalURL) { mp3URL in
+                    if mp3URL == nil {
+                        self.showMP3ConversionFailedAlert(m4aURL: finalURL)
                     }
-                    self.clearRecordingState()
-                    self.recordingState = .idle
-                    self.isWriterStarted = false
-                    self.isHandlingInterruption = false
-                    self.assetWriter = nil
-                    self.assetWriterInput = nil
-                    self.currentRecordingURL = nil
-                    self.recordingDeviceID = nil
-                    self.recordingDeviceName = nil
-                    self.recordingInputSampleRate = nil
-                    self.recordingInputChannelCount = nil
-                    self.activeInputDeviceID = nil
-                    self.activeInputDeviceName = nil
-                    self.engineConfigurationEvaluationWorkItem?.cancel()
-                    self.engineConfigurationEvaluationWorkItem = nil
-                    self.engineConfigurationEvaluationGeneration += 1
-                    self.engineConfigurationRecoveryAttempts = 0
-                    self.releaseSleepPrevention()
-                    LogManager.shared.endRecordingSession()
-                    self.showRecordingSaveFailedAlert(
-                        message: "录音写入器意外丢失，已保留独立恢复记录和现有文件。")
-                    NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
-                    completion?()
+                    self.endOutputFinalization()
+                    if waitForOutputConversion { completeSave() }
+                }
+                if !waitForOutputConversion { completeSave() }
+                return
+            }
+            completeSave()
+        }
+    }
+
+    // MARK: - 文件收尾（正常停止与紧急保存共用）
+
+    /// 在写入队列排空后结束写入、验证媒体并改成最终文件名。
+    /// 任一步失败时这里已经完成失败清理和提示，随后调用 onFailure；
+    /// 成功时调用 onValidated，由调用方完成状态复位、日志和 MP3 转码。两个回调都在主线程执行。
+    private func finalizeWriter(
+        _ writer: AVAssetWriter?,
+        input: AVAssetWriterInput?,
+        outputURL: URL?,
+        missingWriterMessage: String,
+        onFailure: @escaping () -> Void,
+        onValidated: @escaping (_ finalURL: URL, _ writer: AVAssetWriter) -> Void
+    ) {
+        writingQueue.async { [weak self] in
+            guard let writer = writer else {
+                DispatchQueue.main.async {
+                    guard let self = self else { onFailure(); return }
+                    self.completeMissingWriterFinalization(message: missingWriterMessage)
+                    onFailure()
                 }
                 return
             }
 
-            currentInput?.markAsFinished()
-            currentWriter.finishWriting {
-                DispatchQueue.main.async {
-                    guard let self = self else { completion?(); return }
+            input?.markAsFinished()
+            LogManager.shared.debug("写入队列已接收停止指令，正在固化文件...")
 
-                    guard currentWriter.status == .completed, let url = outputURL else {
-                        let message = currentWriter.error?.localizedDescription
-                            ?? "写入器未正常完成（状态码：\(currentWriter.status.rawValue)）"
+            writer.finishWriting {
+                DispatchQueue.main.async {
+                    guard let self = self else { onFailure(); return }
+
+                    guard writer.status == .completed, let url = outputURL else {
+                        let message = writer.error?.localizedDescription
+                            ?? "写入器未正常完成（状态码：\(writer.status.rawValue)）"
                         self.completeFailedWriterFinalization(
-                            writer: currentWriter,
-                            input: currentInput,
-                            message: message
-                        )
-                        completion?()
+                            writer: writer, input: input, message: message)
+                        onFailure()
                         return
                     }
 
@@ -993,60 +950,54 @@ class AudioRecorderManager: NSObject, ObservableObject {
                         case .success:
                             let finalURL = self.renameToFinalFormat(url: url)
                             guard RecordingFinalizationPolicy.shouldClearRecoveryState(
-                                writerCompleted: currentWriter.status == .completed,
+                                writerCompleted: writer.status == .completed,
                                 mediaValidationSucceeded: true,
                                 finalFileExists: FileManager.default.fileExists(atPath: finalURL.path)
                             ) else {
                                 self.completeFailedWriterFinalization(
-                                    writer: currentWriter,
-                                    input: currentInput,
-                                    message: "验证后的录音在重命名阶段丢失"
-                                )
-                                completion?()
+                                    writer: writer, input: input, message: "验证后的录音在重命名阶段丢失")
+                                onFailure()
                                 return
                             }
-                            let shouldConvertToMP3 = AppSettings.shared.outputFormat == .mp3
-                                && MP3Encoder.isEncodingAvailable
-                            // cleanup 会同步通知等待中的退出请求，必须先登记本次转码。
-                            if shouldConvertToMP3 { self.beginOutputFinalization() }
-                            self.recordingState = .idle
-                            self.clearRecordingState()
-                            LogManager.shared.info(
-                                "录音已紧急保存并验证 | 文件: \(finalURL.lastPathComponent)")
-
-                            LogManager.shared.endRecordingSession()
-                            self.completeSuccessfulWriterCleanup(
-                                writer: currentWriter,
-                                input: currentInput
-                            )
-
-                            let completeSave: () -> Void = {
-                                completion?()
-                            }
-
-                            if shouldConvertToMP3 {
-                                self.convertToMP3(from: finalURL) { mp3URL in
-                                    if mp3URL == nil {
-                                        self.showMP3ConversionFailedAlert(m4aURL: finalURL)
-                                    }
-                                    self.endOutputFinalization()
-                                    if waitForOutputConversion { completeSave() }
-                                }
-                                if !waitForOutputConversion { completeSave() }
-                                return
-                            }
-                            completeSave()
+                            onValidated(finalURL, writer)
                         case .failure(let error):
                             self.completeFailedWriterFinalization(
-                                writer: currentWriter,
-                                input: currentInput,
-                                message: error.localizedDescription
-                            )
-                            completion?()
+                                writer: writer, input: input, message: error.localizedDescription)
+                            onFailure()
                         }
                     }
                 }
             }
         }
+    }
+
+    /// 收尾时写入器对象已经不存在：归档恢复记录、复位全部录音状态并提示。
+    private func completeMissingWriterFinalization(message: String) {
+        if let path = currentRecordingURL?.path
+            ?? UserDefaults.standard.string(forKey: recordingFilePathKey)
+        {
+            archiveFailedRecordingRecovery(path: path)
+        }
+        clearRecordingState()
+        recordingState = .idle
+        isWriterStarted = false
+        isHandlingInterruption = false
+        assetWriter = nil
+        assetWriterInput = nil
+        currentRecordingURL = nil
+        recordingDeviceID = nil
+        recordingDeviceName = nil
+        recordingInputSampleRate = nil
+        recordingInputChannelCount = nil
+        activeInputDeviceID = nil
+        activeInputDeviceName = nil
+        engineConfigurationEvaluationWorkItem?.cancel()
+        engineConfigurationEvaluationWorkItem = nil
+        engineConfigurationEvaluationGeneration += 1
+        engineConfigurationRecoveryAttempts = 0
+        releaseSleepPrevention()
+        LogManager.shared.endRecordingSession()
+        showRecordingSaveFailedAlert(message: message)
+        NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
     }
 }

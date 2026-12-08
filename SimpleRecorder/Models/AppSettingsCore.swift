@@ -371,7 +371,7 @@ class AppSettings: ObservableObject {
     // MARK: - Device Management
     func refreshInputDevices() {
         let session = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInMicrophone, .externalUnknown],
+            deviceTypes: [.microphone, .external],
             mediaType: .audio,
             position: .unspecified)
 

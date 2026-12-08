@@ -6,26 +6,6 @@ enum SettingsWindowLayout {
     static let aboutTitleTopPadding: CGFloat = 34
 }
 
-// MARK: - onChange 兼容封装（macOS 13/14 双版本适配）
-private struct AudioSourceChangeModifier: ViewModifier {
-    let value: AudioSource
-    let action: (AudioSource) -> Void
-
-    func body(content: Content) -> some View {
-        if #available(macOS 14.0, *) {
-            content.onChange(of: value) { _, newValue in action(newValue) }
-        } else {
-            content.onChange(of: value, perform: action)
-        }
-    }
-}
-
-extension View {
-    func onAudioSourceChange(_ value: AudioSource, perform action: @escaping (AudioSource) -> Void) -> some View {
-        modifier(AudioSourceChangeModifier(value: value, action: action))
-    }
-}
-
 struct MainWindowView: View {
     var body: some View {
         TabView {
@@ -234,7 +214,7 @@ struct BasicSettingsView: View {
                         }
                     }
                     .disabled(isRecordingBusy)
-                    .onAudioSourceChange(settings.audioSource) { newValue in
+                    .onChange(of: settings.audioSource) { _, newValue in
                         guard newValue != .microphone,
                             let status = SystemAudioPermission.status, status != .granted
                         else { return }
@@ -315,7 +295,7 @@ struct BasicSettingsView: View {
                 Text("存储位置").padding(.bottom, 4)
             }
         }
-        .onChange(of: isRecordingShortcut || isRecordingPauseShortcut) { isCapturingShortcut in
+        .onChange(of: isRecordingShortcut || isRecordingPauseShortcut) { _, isCapturingShortcut in
             if isCapturingShortcut {
                 HotKeyManager.shared.unregisterHotKey()
             } else {
@@ -494,7 +474,7 @@ struct ShortcutRecorderView: View {
             }
         }
         .buttonStyle(.bordered)
-        .onChange(of: isRecording) { newValue in
+        .onChange(of: isRecording) { _, newValue in
             if !newValue {
                 stopMonitoring()
             }
