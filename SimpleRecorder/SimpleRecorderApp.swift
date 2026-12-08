@@ -6,7 +6,6 @@
 //
 
 import AVFoundation
-import PermissionFlow
 import SwiftUI
 
 @main
@@ -98,9 +97,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // 通过实际访问 AVAudioEngine 的 inputNode 来强制触发系统权限检查
         triggerMicrophonePermissionCheck()
 
-        // 【注意】系统音频权限采用按需请求策略
-        // 仅当用户在录制来源中选择"系统声音"或"同时录制"时才触发权限申请
-        // 用户首次启动应用时不再自动弹出权限请求
+        // 系统音频录制权限按需请求：用户选择"系统声音"或"同时录制"时才引导授权，
+        // 首次启动且录制来源为麦克风时不弹出。
 
         #if QA_AUTOMATION
         if let runner = QAAutomationRunner.fromCommandLine() {
@@ -112,6 +110,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         #endif
+
+        // 录制来源已选系统声音但还没有做过授权选择（例如从使用屏幕录制权限的旧版本升级）：
+        // 趁用户在场先完成授权，避免第一次录音或无人值守的定时录音卡在系统授权框上。
+        if AppSettings.shared.audioSource != .microphone,
+            SystemAudioPermission.status == .undetermined
+        {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                Task { @MainActor in
+                    SystemAudioPermissionGuide.ensureAuthorized { _ in }
+                }
+            }
+        }
 
         // 在开放定时任务前立即锁定并开始验证上次异常中断的录音。
         // AudioRecorderManager 初始化时已同步读取 marker，因此菜单/快捷键即使更早创建，
@@ -359,39 +369,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let source = AudioSource(rawValue: rawValue)
         else { return }
 
-        // 选择需要屏幕录制权限的音源时,如果未授权,触发 PermissionFlow 拖拽授权动画
-        if source != .microphone && !AppSettings.hasScreenCapturePermission {
-            LogManager.shared.info("从菜单栏触发屏幕录制权限引导 | 目标音源: \(source.displayName)")
-
-            // 计算菜单栏图标在屏幕坐标系下的位置,作为动画飞行起点
-            let sourceFrame: CGRect = {
-                guard let button = statusItem.button,
-                    let buttonWindow = button.window
-                else {
-                    return CGRect(
-                        x: NSEvent.mouseLocation.x - 16,
-                        y: NSEvent.mouseLocation.y - 16,
-                        width: 32, height: 32)
+        // 需要系统声音的音源：先确认「系统音频录制」授权，未授权时引导后再切换。
+        if source != .microphone {
+            Task { @MainActor [weak self] in
+                SystemAudioPermissionGuide.ensureAuthorized { isAuthorized in
+                    guard isAuthorized else { return }
+                    self?.applyAudioSource(source)
                 }
-                let buttonFrameInWindow = button.convert(button.bounds, to: nil)
-                return buttonWindow.convertToScreen(buttonFrameInWindow)
-            }()
-
-            // PermissionFlow API 是 @MainActor isolated,而 @objc selector 默认不是,
-            // 用 Task { @MainActor in ... } 切到 MainActor 上调用。
-            // 使用默认 configuration——不请求 Accessibility 权限。
-            // PermissionFlow 内部在无 AX 时会回退到 Window Server polling,
-            // 悬浮窗仍能跟踪系统设置窗口,只是响应速度略慢——录音 app 没必要为此让用户授权「控制电脑」。
-            Task { @MainActor in
-                PermissionFlow.makeController().authorize(
-                    pane: .screenRecording,
-                    suggestedAppURLs: [Bundle.main.bundleURL],
-                    sourceFrameInScreen: sourceFrame
-                )
             }
             return
         }
 
+        applyAudioSource(source)
+    }
+
+    private func applyAudioSource(_ source: AudioSource) {
         AppSettings.shared.audioSource = source
 
         // 刷新菜单以更新选中状态

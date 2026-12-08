@@ -155,8 +155,23 @@ fi
 echo
 echo "== Run app automation =="
 set +e
-"$APP_BIN" --qa-scenario "$SCENARIO_PATH" >"$QA_DIR/app.stdout.log" 2>"$QA_DIR/app.stderr.log" &
-APP_PID=$!
+# 通过 LaunchServices 启动：「系统音频录制」授权按应用自身归属，
+# 作为脚本子进程直接运行时系统既不弹授权框也不认已有授权。
+# 不使用 open 的 --stdout/--stderr：带这两个参数时授权归属会变。应用日志以日志目录为准。
+: >"$QA_DIR/app.stdout.log"
+: >"$QA_DIR/app.stderr.log"
+open -n -W "$APP_PATH" --args --qa-scenario "$SCENARIO_PATH" &
+OPEN_PID=$!
+APP_PID=""
+for _ in $(seq 1 50); do
+  APP_PID="$(pgrep -n -f "$APP_BIN" || true)"
+  [[ -n "$APP_PID" ]] && break
+  sleep 0.2
+done
+if [[ -z "$APP_PID" ]]; then
+  echo "QA App 未能启动: $APP_PATH" >&2
+  exit 1
+fi
 APP_EXIT=0
 deadline=$((SECONDS + QA_TIMEOUT_SECONDS))
 
@@ -164,7 +179,7 @@ while kill -0 "$APP_PID" >/dev/null 2>&1; do
   if (( SECONDS >= deadline )); then
     echo "QA 自动化超时，请求 App 优雅退出: $APP_PID" >&2
     if qa_gracefully_quit_pid "$APP_PID" "$APP_BIN"; then
-      wait "$APP_PID" >/dev/null 2>&1 || true
+      wait "$OPEN_PID" >/dev/null 2>&1 || true
     else
       echo "QA App 仍在运行，为避免丢失录音，脚本未强制终止它。" >&2
     fi
@@ -175,7 +190,7 @@ while kill -0 "$APP_PID" >/dev/null 2>&1; do
 done
 
 if [[ "$APP_EXIT" -eq 0 ]]; then
-  wait "$APP_PID"
+  wait "$OPEN_PID"
   APP_EXIT=$?
 fi
 set -e

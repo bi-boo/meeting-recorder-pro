@@ -7,7 +7,7 @@
 **技术栈**：
 - **UI 框架**：SwiftUI (主视图) + AppKit (菜单栏与生命周期管理)
 - **音频处理**：AVFoundation (`AVAudioEngine` 采集, `AVAssetWriter` 写入)
-- **系统音频**：ScreenCaptureKit (macOS 13.0+ 系统音频采集)
+- **系统音频**：Core Audio 进程 tap（macOS 14.2+）
 - **MP3 编码**：MP3Encoder 优先使用内嵌 LAME 分块转码；系统原生 MP3 仅作为兜底
 - **热键管理**：Carbon (全局快捷键注册)
 - **存储**：UserDefaults (配置与状态持久化) + Keychain (自动录音任务授权摘要)
@@ -36,11 +36,12 @@
 - **分片存储**：配置 `AVAssetWriter` 的 `movieFragmentInterval`，周期性（10s）写入 `moof` 片段
 - **零合并恢复**：崩溃后文件本身就是合法的 MP4 流，直接读取即可
 
-### H3 多音频源架构（macOS 13.0+）
+### H3 多音频源架构
 - **麦克风采集**：选择“系统默认”且默认输入可采集时，通过 `AVAudioEngine.inputNode` 采集；手动选择的麦克风、系统默认不可采集时的替代麦克风，以及蓝牙或 AirPlay 输出场景，改用独立的 `AVCaptureSession` 直接采集指定设备，再经 `AVAudioSourceNode` 接入混音器
 - **不修改系统默认输入**：录音从不改写用户的系统默认输入设备。macOS 27 上设置默认输入会返回成功但不生效，旧做法会让手动选择的麦克风启动失败
 - **独立采集诊断**：渲染线程取不到足够麦克风帧时补静音，补静音帧数写入每 30 秒的进度日志和结束录音日志，用于判断采集时钟抖动
-- **系统音频采集**：使用 `ScreenCaptureKit` 的 `SCStream` 采集系统音频输出
+- **系统音频采集**：`SystemAudioTapCapture` 用 Core Audio 进程 tap 采集。创建全局单声道 tap（排除本进程，QA 构建不排除）和只挂 tap 的私有聚合设备，IOProc 调度到 `systemAudioSampleQueue` 串行队列，在队列上转成 48 kHz 单声道后进入弹性缓冲队列。聚合设备不挂输出设备、不开 `tapautostart`：采集不依赖具体输出设备，切换耳机、改采样率、进出蓝牙通话模式都不需要重建；没有声音播放时回调照常到达，断流监测按帧数判断仍然有效。显示器睡眠和锁屏时继续出帧，所以录系统声音时不再阻止显示器睡眠
+- **系统音频录制授权**：只需要「系统音频录制」权限，不需要屏幕录制权限。首次启动采集时系统弹出授权框，用户做出选择前启动调用不返回，所以启动放在后台线程并限时 60 秒。被拒绝时所有调用都成功、数据全零，与「没有声音在播放」无法从内容区分，因此 `SystemAudioPermission` 通过 TCC 框架的 `TCCAccessPreflight` 查询授权状态（非公开接口，查询不弹框；接口不可用时返回未知，不阻止录音）。启动采集后授权状态不是已授权时，本次录音启动失败并提示恢复步骤。`SystemAudioPermissionGuide` 负责切换录制来源和应用启动时的引导
 - **混音处理**：通过 `AVAudioMixerNode` 将麦克风和系统音频混合
 - **无监听设计**：独立 `recordingMixer` 节点不连接输出，杜绝回声
 
@@ -65,16 +66,16 @@
 ### H3 防休眠机制
 - 集成 `IOKit` 电源管理 API
 - 录音期间通过 `IOPMAssertionCreateWithDescription` 申请 `kIOPMAssertionTypeNoIdleSleep` 断言
-- 确保 CPU 持续运行而允许屏幕关闭
+- 确保 CPU 持续运行而允许屏幕关闭；录系统声音时同样允许屏幕熄灭和锁屏
 
 ### H3 录音中断检测机制
 - **设备监听**：通过 Core Audio `AudioObjectAddPropertyListenerBlock` 监听 `kAudioHardwarePropertyDefaultInputDevice` 和 `kAudioHardwarePropertyDevices`
 - **引擎监听**：监听 `.AVAudioEngineConfigurationChange` 通知检测音频配置变更
-- **系统音频监听**：实现 `SCStreamDelegate.stream(_:didStopWithError:)` 捕获 SCStream 错误
+- **系统音频监听**：进程 tap 没有错误回调，采集异常由系统声音断流监测（8 秒没有新帧）发现
 - 定时检查：首次录音和暂停恢复共用计时器，每 30 秒检查磁盘空间，并检查 AssetWriter 状态；使用单调时钟分别监测渲染帧、独立麦克风输入帧和系统声音回调帧，避免静音填充掩盖任一路输入断流。系统声音源节点在没有数据时会填静音，所以 SCStream 回调必须单独计数。
 - **静音告警**：断流监测只看帧数，静音帧照常增长，所以另有 `RecordingSilenceMonitor` 按电平判断。计时器每秒读取被监测音频的采样峰值，连续 60 秒低于 -80 dBFS 时右上角提示「没有录到声音」并写日志，录音不中断；每段连续静音只提示一次，声音恢复后重新计时，暂停后继续时重置。混合模式只监测麦克风（独立采集取入队数据，输入节点路径在节点上装只读电平的 tap），仅麦克风和仅系统声音模式监测混音器输出。
 - 中断枚举：`RecordingInterruptionReason` 定义 8 种场景（设备移除/设备变更/引擎配置/采集断流/系统声音断流/系统音频错误/磁盘不足/写入失败）。
-- **统一处理**：`handleRecordingInterruption()` 按原因分两类。采集侧中断（设备移除/设备变更/引擎配置/采集断流/系统声音断流/系统音频错误）不关闭 `AVAssetWriter`：先关闭重连门禁和写入门禁，拆除采集链路（含 SCStream），按 `RecordingAutomaticRestartPolicy`（2 秒、5 秒、10 秒三次）重建，新链路的引擎在运行、输入格式稳定且各路输入都有新增帧才算恢复；恢复时由 `RecordingCaptureReconnectionPolicy` 算出空档帧数，在门禁锁内把静音排进写入队列、拨好帧计数后再放行新音频，所以文件时间轴与会议进程一致，右上角提示「录音已自动恢复」并可直接停止。重连期间 `recordingState` 保持 `.recording`，断流和静音监测暂停，计时照常。三次都失败则保存已录内容并显示需要用户点击「再次录音」的中断提示。磁盘不足和写入失败时文件本身无法继续，仍然保存当前文件后自动开始新一段。用户主动停止、暂停、退出和到达时长上限会取消进行中的重连。
+- **统一处理**：`handleRecordingInterruption()` 按原因分两类。采集侧中断（设备移除/设备变更/引擎配置/采集断流/系统声音断流）不关闭 `AVAssetWriter`：先关闭重连门禁和写入门禁，拆除采集链路（含 SCStream），按 `RecordingAutomaticRestartPolicy`（2 秒、5 秒、10 秒三次）重建，新链路的引擎在运行、输入格式稳定且各路输入都有新增帧才算恢复；恢复时由 `RecordingCaptureReconnectionPolicy` 算出空档帧数，在门禁锁内把静音排进写入队列、拨好帧计数后再放行新音频，所以文件时间轴与会议进程一致，右上角提示「录音已自动恢复」并可直接停止。重连期间 `recordingState` 保持 `.recording`，断流和静音监测暂停，计时照常。三次都失败则保存已录内容并显示需要用户点击「再次录音」的中断提示。磁盘不足和写入失败时文件本身无法继续，仍然保存当前文件后自动开始新一段。用户主动停止、暂停、退出和到达时长上限会取消进行中的重连。
 - **暂停期间的中断**：不替用户恢复录音，只拆除失效的采集链路并记下原因；用户继续时恢复计时并立即重建采集，暂停时长不补静音。
 - **补静音的起点**：取 `enqueuedEndFrame`（已排进写入队列的最后位置），不取 `framesCounter`，因为中断瞬间可能有一帧已取走时间戳却被写入门禁拒绝。
 - **启动失败提示**：三条启动路径（麦克风、系统声音/混合、启动稳定门禁）失败时都用右上角非阻塞通知说明原因，不再用模态框。

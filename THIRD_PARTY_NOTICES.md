@@ -2,17 +2,6 @@
 
 The application source is distributed under the MIT License. The binary distribution also contains the following third-party components. Versions and revisions come from the committed Swift Package Manager resolution file or the bundled static library.
 
-## PermissionFlow
-
-- Source: <https://github.com/bi-boo/PermissionFlow>
-- Version: `2.1.0`
-- Revision: `6d6f13176f8942535d6c1acd75d7a3446bbf0acd`
-- License: MIT License
-- Copyright: `Copyright (c) 2026 小弟调调`
-- Purpose: macOS privacy-permission guidance.
-
-The complete upstream license is included in the DMG as `PermissionFlow-LICENSE.txt`.
-
 ## Sparkle
 
 - Source: <https://github.com/sparkle-project/Sparkle>

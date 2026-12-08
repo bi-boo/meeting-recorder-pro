@@ -27,7 +27,7 @@ def parse_args():
     parser.add_argument("--tag", help="GitHub release tag. Defaults to v<short-version>.")
     parser.add_argument("--private-key", default="config/sparkle_ed25519_private.pem", help="Ed25519 private key PEM.")
     parser.add_argument("--output", default="build/appcast.xml", help="Output appcast XML path.")
-    parser.add_argument("--minimum-system-version", default="13.0", help="Minimum macOS version.")
+    parser.add_argument("--minimum-system-version", default="14.2", help="Minimum macOS version.")
     return parser.parse_args()
 
 

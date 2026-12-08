@@ -43,9 +43,6 @@ extension AudioRecorderManager {
         // currentAudioSource 已在权限检查前锁定，避免用户在异步授权期间切换设置，
         // 也确保仅系统声音模式不会误走麦克风权限。
 
-        // 系统音频采集依赖 ScreenCaptureKit 的显示器捕获对象，需在启动采集前阻止显示器睡眠。
-        setupDisplaySleepPreventionForSystemAudio()
-
         // 根据音频源类型选择不同的启动方式
         switch currentAudioSource {
         case .microphone:
@@ -153,7 +150,6 @@ extension AudioRecorderManager {
             }
 
             resetRecordingStartupStabilityState()
-            releaseDisplaySleepPrevention()
             recordingState = .idle
             NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
             return false
@@ -251,14 +247,8 @@ extension AudioRecorderManager {
                 systemAudioSourceNode = nil
             }
 
-            // 【关键】必须停止 SCStream 以释放屏幕录制权限
             invalidateSystemAudioCaptureGeneration()
-            let stream = systemAudioStream
-            systemAudioStream = nil
-            systemAudioOutput = nil
-            Task {
-                try? await stream?.stopCapture()
-            }
+            stopSystemAudioCapture()
 
             // 清空缓冲队列
             clearSystemAudioBufferQueue()
@@ -277,7 +267,6 @@ extension AudioRecorderManager {
             }
 
             resetRecordingStartupStabilityState()
-            releaseDisplaySleepPrevention()
             recordingState = .idle
             NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
         }
@@ -438,11 +427,9 @@ extension AudioRecorderManager {
 
         do {
             // 启动期的 AVAudioEngine 格式协商只需重建麦克风/混音链路。
-            // 混合录音已启动的 SCStream 不受该通知影响，保留它可避免
-            // stopCapture() 的异步等待卡住整个恢复任务。
+            // 混合录音已启动的系统音频采集不受该通知影响，保留它避免重复创建。
             let canReuseSystemAudioCapture = currentAudioSource == .both
-                && systemAudioStream != nil
-                && systemAudioOutput != nil
+                && systemAudioCapture != nil
             prepareAudioEngineForNewRecording(
                 preserveSystemAudioCapture: canReuseSystemAudioCapture)
             if currentAudioSource == .microphone {
@@ -1197,15 +1184,8 @@ extension AudioRecorderManager {
         audioEngine.stop()
         audioEngine.reset()
 
-        // 3. 处理系统音频流的异步释放
-        if #available(macOS 13.0, *) {
-            let stream = systemAudioStream
-            systemAudioStream = nil
-            systemAudioOutput = nil
-            Task {
-                try? await stream?.stopCapture()
-            }
-        }
+        // 3. 释放系统音频采集
+        stopSystemAudioCapture()
 
         // 4. 置空各节点引用
         systemAudioSourceNode = nil
@@ -1249,31 +1229,6 @@ extension AudioRecorderManager {
             }
         }
 
-        setupDisplaySleepPreventionForSystemAudio()
-    }
-
-    /// 录制系统音频时阻止显示器睡眠，避免 ScreenCaptureKit 捕获对象失效导致录音中断
-    func setupDisplaySleepPreventionForSystemAudio() {
-        guard currentAudioSource == .systemAudio || currentAudioSource == .both else { return }
-        guard displaySleepAssertionID == 0 else { return }
-
-        let reason = "正在录制系统音频，保持显示器唤醒以避免系统音频采集中断。" as CFString
-        let result = IOPMAssertionCreateWithDescription(
-            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-            "MeetingRecorderProSystemAudioDisplay" as CFString,
-            reason,
-            nil,
-            nil,
-            0,
-            nil,
-            &displaySleepAssertionID
-        )
-
-        if result == kIOReturnSuccess {
-            LogManager.shared.info("已开启系统音频防显示器睡眠断言 | AssertionID: \(displaySleepAssertionID)")
-        } else {
-            LogManager.shared.warning("开启系统音频防显示器睡眠断言失败 | 错误码: \(result)")
-        }
     }
 
     /// 释放防止休眠断言
@@ -1287,22 +1242,8 @@ extension AudioRecorderManager {
                 LogManager.shared.warning("释放防休眠断言失败 | 错误码: \(result)")
             }
         }
-
-        releaseDisplaySleepPrevention()
     }
 
-    /// 释放系统音频防显示器睡眠断言
-    func releaseDisplaySleepPrevention() {
-        guard displaySleepAssertionID != 0 else { return }
-
-        let result = IOPMAssertionRelease(displaySleepAssertionID)
-        if result == kIOReturnSuccess {
-            LogManager.shared.info("已释放系统音频防显示器睡眠断言")
-            displaySleepAssertionID = 0
-        } else {
-            LogManager.shared.warning("释放系统音频防显示器睡眠断言失败 | 错误码: \(result)")
-        }
-    }
 }
 
 final class MicrophoneAudioStreamOutput: NSObject,

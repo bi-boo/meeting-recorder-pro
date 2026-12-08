@@ -12,7 +12,7 @@
 //
 //  具体功能模块拆分到以下 extension 文件：
 //  - AudioRecorderManagerEngine.swift        音频引擎配置 / 麦克风采集 / 防休眠
-//  - AudioRecorderManagerSystemAudio.swift   系统音频采集 / 弹性缓冲 / SCStream
+//  - AudioRecorderManagerSystemAudio.swift   系统音频采集 / 弹性缓冲 / 进程 tap
 //  - AudioRecorderManagerWriter.swift        Buffer 池 / AssetWriter 写入 / 文件命名 / MP3 转换
 //  - AudioRecorderManagerDevice.swift        设备监听 / 设备激活
 //  - AudioRecorderManagerUI.swift            弹窗 / 磁盘+权限检查 / 中断处理
@@ -26,7 +26,6 @@ import CoreMedia
 import Foundation
 import IOKit.pwr_mgt
 import os
-import ScreenCaptureKit
 
 // MARK: - 录音状态枚举
 /// 用单一枚举描述录音生命周期的所有核心状态，替代原来的多个布尔变量
@@ -46,7 +45,6 @@ enum RecordingInterruptionReason {
     case engineConfigurationChanged  // 音频引擎配置变更
     case audioCaptureStalled  // 音频采集停止产出帧
     case systemAudioCaptureStalled  // 系统声音采集停止产出数据
-    case systemAudioStreamError(Error)  // 系统音频采集错误
     case diskSpaceFull  // 磁盘空间不足
     case writerFailed(Error?)  // 写入器失败
 
@@ -62,9 +60,7 @@ enum RecordingInterruptionReason {
         case .audioCaptureStalled:
             return "录音采集异常停止"
         case .systemAudioCaptureStalled:
-            return "系统声音采集停止产出数据（例如屏幕锁定或显示器断开）"
-        case .systemAudioStreamError:
-            return "系统声音采集被中断（可能是权限被撤销）"
+            return "系统声音采集停止产出数据"
         case .diskSpaceFull:
             return "磁盘空间不足"
         case .writerFailed:
@@ -77,7 +73,7 @@ enum RecordingInterruptionReason {
     var canContinueInSameFile: Bool {
         switch self {
         case .deviceRemoved, .deviceChanged, .engineConfigurationChanged,
-            .audioCaptureStalled, .systemAudioCaptureStalled, .systemAudioStreamError:
+            .audioCaptureStalled, .systemAudioCaptureStalled:
             return true
         case .diskSpaceFull, .writerFailed:
             return false
@@ -116,7 +112,6 @@ class AudioRecorderManager: NSObject, ObservableObject {
         label: "com.meetingrecorderpro.writingQueue", qos: .userInitiated)
     var recordingTimer: Timer?
     var sleepAssertionID: IOPMAssertionID = 0
-    var displaySleepAssertionID: IOPMAssertionID = 0
     var accumulatedDuration: TimeInterval = 0
     var currentSegmentStartTime: Date?
     var actualStartTime: Date?
@@ -153,9 +148,8 @@ class AudioRecorderManager: NSObject, ObservableObject {
     // 当前录音使用的音频源（录音开始时锁定）
     var currentAudioSource: AudioSource = .microphone
 
-    // 系统音频采集相关（macOS 13.0+）
-    var systemAudioStream: SCStream?
-    var systemAudioOutput: SystemAudioStreamOutput?
+    // 系统音频采集（Core Audio 进程 tap）
+    var systemAudioCapture: SystemAudioTapCapture?
     let systemAudioSampleQueueKey = DispatchSpecificKey<Bool>()
     let systemAudioSampleQueue = DispatchQueue(
         label: "com.meetingrecorderpro.systemAudioSampleQueue", qos: .userInitiated)
@@ -199,8 +193,9 @@ class AudioRecorderManager: NSObject, ObservableObject {
     var systemAudioBufferHeadIndex = 0
     var systemAudioBufferReadOffset: AVAudioFrameCount = 0  // 追踪第一帧缓冲区的读取进度
     var isSystemAudioBuffering = true  // 缓冲状态机
-    let systemAudioPreRollHighWaterMark = 3  // 降低到 3 个包（约 60ms），减少断续感
-    let systemAudioQueueLimit = 600  // 容错缓冲区上限
+    // 进程 tap 每个包 512 帧（约 10.7ms）：预缓冲 6 个包约 64ms，上限 1200 个包约 12.8 秒。
+    let systemAudioPreRollHighWaterMark = 6
+    let systemAudioQueueLimit = 1200
     let systemAudioQueueLock = NSLock()
 
     // 音频转换器缓存，用于修复系统音转换时的相位不连续/失真问题
@@ -265,7 +260,7 @@ class AudioRecorderManager: NSObject, ObservableObject {
     var silenceMonitor = RecordingSilenceMonitor()
     // 被监测音频自上次检查以来的采样峰值：音频线程写入，主线程 timer 读取并清零。
     let monitoredAudioPeak = OSAllocatedUnfairLock<Float>(initialState: 0)
-    // 系统声音回调帧数：SCStream 回调线程写入，主线程 timer 读取。
+    // 系统声音回调帧数：tap 回调队列写入，主线程 timer 读取。
     let capturedSystemAudioFrameCount = OSAllocatedUnfairLock<Int64>(initialState: 0)
 
     // 采集侧中断后在同一个文件里重连采集（见 RecordingCaptureReconnectionPolicy）。
@@ -527,7 +522,7 @@ class AudioRecorderManager: NSObject, ObservableObject {
         // 提前进入 starting 状态，防止并发调用
         recordingState = .starting
         recordingDuration = 0
-        currentAudioSource = effectiveAudioSource(for: AppSettings.shared.audioSource)
+        currentAudioSource = AppSettings.shared.audioSource
         recordingStartupGeneration += 1
         resetRecordingStartupStabilityState()
         NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
@@ -586,14 +581,6 @@ class AudioRecorderManager: NSObject, ObservableObject {
         RecordingPermissionPolicy.requiresMicrophonePermission(
             isSystemAudioOnly: source == .systemAudio
         )
-    }
-
-    func effectiveAudioSource(for requestedSource: AudioSource) -> AudioSource {
-        guard AppSettings.isSystemAudioSupported || requestedSource == .microphone else {
-            LogManager.shared.warning("系统版本不支持系统音频采集，已降级为麦克风模式")
-            return .microphone
-        }
-        return requestedSource
     }
 
     // MARK: - 公开 API：停止录音
@@ -809,7 +796,7 @@ class AudioRecorderManager: NSObject, ObservableObject {
         systemAudioBufferReadOffset = 0
         systemAudioQueueLock.unlock()
 
-        // 5. 【关键优化】系统音频采集 (SCStream) 在暂停时不关闭。
+        // 5. 【关键优化】系统音频采集在暂停时不关闭。
         recordingState = .paused
         clearMicrophoneAudioState()
 
@@ -847,7 +834,7 @@ class AudioRecorderManager: NSObject, ObservableObject {
         }
 
         // 2. 先在系统音频采集队列上重置缓冲和 converter，再恢复录音态。
-        //    这样不会和正在执行的 SCStream 音频回调并发访问同一个 AVAudioConverter。
+        //    这样不会和正在执行的 系统音频回调并发访问同一个 AVAudioConverter。
         resetSystemAudioStateForResume()
         clearMicrophoneAudioState()
         recordingState = .recording

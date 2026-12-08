@@ -9,7 +9,7 @@
 | 应用名称 | 会议录音 Pro |
 | Bundle ID | `com.meetingrecorderpro.app` |
 | 当前版本 | `1.0.8` (`9`) |
-| 支持系统 | macOS 13.0 或更高版本 |
+| 支持系统 | macOS 14.2 或更高版本 |
 | 当前发布架构 | Apple Silicon (`arm64`) |
 | 分发产物 | `MeetingRecorderPro_YYYYMMDD.dmg` |
 | DMG 内应用名 | `会议录音 Pro.app` |
@@ -61,10 +61,10 @@ RELEASE_INTEGRATION_REPORT="test-results/recording-integration/<timestamp>/repor
 ## 权限说明
 
 - 麦克风权限：用于录制本机麦克风输入。
-- 屏幕与系统音频录制权限：仅在用户选择“仅系统声音”或“麦克风 + 系统声音”时需要，用于通过 ScreenCaptureKit 采集系统音频。
+- 系统音频录制权限：仅在用户选择“仅系统声音”或“麦克风 + 系统声音”时需要，用于通过 Core Audio 进程 tap 采集系统音频。不需要屏幕录制权限。
 - 文件访问权限：用于保存到用户选择的录音目录。
 
-当前独立分发版本不启用 App Sandbox，原因是 PermissionFlow 的系统设置拖拽授权引导需要跨进程跟踪系统设置窗口。由于不提交 Mac App Store，这个取舍与当前分发策略一致。
+当前独立分发版本不启用 App Sandbox。系统声音用 Core Audio 进程 tap 采集，并通过 TCC 框架的非公开接口查询「系统音频录制」授权状态，两者在 App Sandbox 下都没有验证过，后者也不符合 Mac App Store 的审核要求。由于不提交 Mac App Store，这个取舍与当前分发策略一致。
 
 ## 自动更新
 
@@ -89,7 +89,7 @@ RELEASE_INTEGRATION_REPORT="test-results/recording-integration/<timestamp>/repor
 - 根目录保留 `LICENSE`，明确主项目开源许可证。
 - 保留 `THIRD_PARTY_NOTICES.md`，发布说明中注明第三方组件来源。
 - 保留 `SimpleRecorder/ThirdParty/lame/COPYING`，发布说明中注明内嵌 LAME 的许可来源。
-- `build_dmg.sh` 会把项目许可证、第三方声明、PermissionFlow/Sparkle 完整许可证，以及 LAME 许可证、完整源码包和源码/重链接说明放入 DMG 根目录。
+- `build_dmg.sh` 会把项目许可证、第三方声明、Sparkle 完整许可证，以及 LAME 许可证、完整源码包和源码/重链接说明放入 DMG 根目录。
 - 当前公开版支持 M4A 与 MP3 输出；MP3 由内嵌 `libmp3lame.a` 分块转码实现。
 - 二进制 DMG 内继续分发 `libmp3lame.a` 时，DMG 和同一 GitHub Release 必须包含校验通过的 `lame-3.100.tar.gz`，Release Notes 需要说明该源码资产。
 - 跑完整 QA：
@@ -117,5 +117,5 @@ spctl --assess --type open --context context:primary-signature --verbose=4 Meeti
 - 支持 M4A 和 MP3 输出，便于上传到只接受 MP3 的转写服务。
 - MP3 转码使用内嵌 LAME 分块编码；第三方组件许可和重建说明见 `THIRD_PARTY_NOTICES.md`。
 
-下载 DMG 后打开，将“会议录音 Pro.app”拖入 Applications 文件夹。首次录音需要授予麦克风权限；录制系统声音时需要额外授予屏幕与系统音频录制权限。
+下载 DMG 后打开，将“会议录音 Pro.app”拖入 Applications 文件夹。首次录音需要授予麦克风权限；录制系统声音时需要额外授予系统音频录制权限。
 ```

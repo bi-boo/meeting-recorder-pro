@@ -29,7 +29,6 @@
 		026 /* MP3Encoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 146; };
 		027 /* libmp3lame.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 147; };
 		028 /* UpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 126; };
-		030 /* PermissionFlow in Frameworks */ = {isa = PBXBuildFile; productRef = 060 /* PermissionFlow */; };
 		033 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 061 /* Sparkle */; };
 		031 /* TimerTask.swift in Sources */ = {isa = PBXBuildFile; fileRef = 130; };
 		032 /* TimerTaskTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 150; };
@@ -92,7 +91,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				033 /* Sparkle in Frameworks */,
-				030 /* PermissionFlow in Frameworks */,
 				027 /* libmp3lame.a in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -246,7 +244,6 @@
 			);
 			name = SimpleRecorder;
 			packageProductDependencies = (
-				060 /* PermissionFlow */,
 				061 /* Sparkle */,
 			);
 			productName = SimpleRecorder;
@@ -299,7 +296,6 @@
 			);
 			mainGroup = 300;
 			packageReferences = (
-				800 /* XCRemoteSwiftPackageReference "PermissionFlow" */,
 				801 /* XCRemoteSwiftPackageReference "Sparkle" */,
 			);
 			productRefGroup = 302 /* Products */;
@@ -434,7 +430,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.2;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -490,7 +486,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.2;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = macosx;
@@ -574,7 +570,7 @@
 						"@executable_path/../Frameworks",
 						"@loader_path/../Frameworks",
 					);
-					MACOSX_DEPLOYMENT_TARGET = 14.0;
+					MACOSX_DEPLOYMENT_TARGET = 14.2;
 					MARKETING_VERSION = 1.0.10;
 					PRODUCT_BUNDLE_IDENTIFIER = com.meetingrecorderpro.app.tests;
 					PRODUCT_NAME = "$(TARGET_NAME)";
@@ -596,7 +592,7 @@
 						"@executable_path/../Frameworks",
 						"@loader_path/../Frameworks",
 					);
-					MACOSX_DEPLOYMENT_TARGET = 14.0;
+					MACOSX_DEPLOYMENT_TARGET = 14.2;
 					MARKETING_VERSION = 1.0.10;
 					PRODUCT_BUNDLE_IDENTIFIER = com.meetingrecorderpro.app.tests;
 					PRODUCT_NAME = "$(TARGET_NAME)";
@@ -637,14 +633,6 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
-		800 /* XCRemoteSwiftPackageReference "PermissionFlow" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/bi-boo/PermissionFlow.git";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 2.1.0;
-			};
-		};
 		801 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/sparkle-project/Sparkle";
@@ -656,11 +644,6 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		060 /* PermissionFlow */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 800 /* XCRemoteSwiftPackageReference "PermissionFlow" */;
-			productName = PermissionFlow;
-		};
 		061 /* Sparkle */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 801 /* XCRemoteSwiftPackageReference "Sparkle" */;

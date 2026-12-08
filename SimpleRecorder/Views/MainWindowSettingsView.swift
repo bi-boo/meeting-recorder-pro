@@ -1,5 +1,4 @@
 import Carbon
-import PermissionFlow
 import SwiftUI
 
 enum SettingsWindowLayout {
@@ -136,7 +135,7 @@ struct AboutMetadataView: View {
 
             AboutInfoRow(title: "版本", value: versionText)
             AboutInfoRow(title: "开源许可", value: "MIT License")
-            AboutInfoRow(title: "第三方组件", value: "PermissionFlow、LAME / libmp3lame")
+            AboutInfoRow(title: "第三方组件", value: "Sparkle、LAME / libmp3lame")
         }
         .font(.system(size: 12))
     }
@@ -236,22 +235,18 @@ struct BasicSettingsView: View {
                     }
                     .disabled(isRecordingBusy)
                     .onAudioSourceChange(settings.audioSource) { newValue in
-                        if newValue != .microphone && !AppSettings.hasScreenCapturePermission {
-                            LogManager.shared.info(
-                                "从主窗口触发屏幕录制权限引导 | 目标音源: \(newValue.displayName)")
-                            // 命令式触发 PermissionFlow：自动打开系统设置 + 飞行动画 + 拖拽授权悬浮窗
-                            // 用默认 configuration——不主动请求 Accessibility 权限,
-                            // PermissionFlow 内部在无 AX 时会回退到 Window Server polling,悬浮窗仍可跟踪。
-                            let mouse = NSEvent.mouseLocation
-                            let sourceFrame = CGRect(
-                                x: mouse.x - 16, y: mouse.y - 16, width: 32, height: 32)
-                            PermissionFlow.makeController().authorize(
-                                pane: .screenRecording,
-                                suggestedAppURLs: [Bundle.main.bundleURL],
-                                sourceFrameInScreen: sourceFrame
-                            )
-                            DispatchQueue.main.async {
-                                settings.audioSource = .microphone
+                        guard newValue != .microphone,
+                            let status = SystemAudioPermission.status, status != .granted
+                        else { return }
+                        // 未授权时先退回麦克风，授权成功后再切到用户选择的来源。
+                        LogManager.shared.info(
+                            "从主窗口触发系统音频录制授权引导 | 目标音源: \(newValue.displayName)")
+                        DispatchQueue.main.async {
+                            settings.audioSource = .microphone
+                            SystemAudioPermissionGuide.ensureAuthorized { isAuthorized in
+                                if isAuthorized {
+                                    settings.audioSource = newValue
+                                }
                             }
                         }
                     }
@@ -280,17 +275,6 @@ struct BasicSettingsView: View {
                         }
                     }
 
-                    // 权限提示
-                    if !AppSettings.isSystemAudioSupported {
-                        HStack(spacing: 6) {
-                            Image(systemName: "info.circle")
-                                .foregroundColor(.orange)
-                            Text("录音系统声音需要 macOS 13 或更新版本")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Spacer()
-                        }
-                    }
                 }
                 .padding(.vertical, 4)
             } header: {

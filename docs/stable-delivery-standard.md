@@ -99,7 +99,7 @@ scripts/run_full_qa.sh
 - Release 构建成功。
 - `.app` 和 `.dmg` codesign verify 通过。
 - `hdiutil verify` 通过。
-- DMG 根目录包含应用、项目许可证、第三方声明、PermissionFlow/Sparkle 完整许可证，以及 LAME 许可证、完整 `lame-3.100.tar.gz` 源码包和源码/重链接说明。
+- DMG 根目录包含应用、项目许可证、第三方声明、Sparkle 完整许可证，以及 LAME 许可证、完整 `lame-3.100.tar.gz` 源码包和源码/重链接说明。
 
 正式公开分发包：
 

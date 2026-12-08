@@ -54,7 +54,6 @@ test -f "$MOUNT_DIR/LAME-COPYING.txt"
 test -f "$MOUNT_DIR/LAME-SOURCE-AND-RELINKING.md"
 test -f "$MOUNT_DIR/lame-3.100.tar.gz"
 echo "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e  $MOUNT_DIR/lame-3.100.tar.gz" | shasum -a 256 -c -
-test -f "$MOUNT_DIR/PermissionFlow-LICENSE.txt"
 test -f "$MOUNT_DIR/Sparkle-LICENSE.txt"
 hdiutil detach "$MOUNT_DIR"
 rmdir "$MOUNT_DIR"
@@ -138,12 +137,12 @@ scripts/run_full_qa.sh
 Release Notes 至少包含：
 
 - 版本号。
-- 支持系统：macOS 13.0+。
+- 支持系统：macOS 14.2+。
 - 架构：Apple Silicon (`arm64`)。
 - 核心功能：麦克风、系统声音、混合录音、定时录音、M4A/MP3。
-- 权限说明：麦克风、屏幕与系统音频录制。
+- 权限说明：麦克风、系统音频录制。
 - 隐私说明：仅访问 GitHub Releases 检查更新，不上传录音或遥测。
-- 第三方组件说明：PermissionFlow、Sparkle、LAME，以及 LAME 源码/重链接说明。
+- 第三方组件说明：Sparkle、LAME，以及 LAME 源码/重链接说明。
 - SHA256。
 
 ## 发布后检查

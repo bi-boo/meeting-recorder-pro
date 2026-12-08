@@ -9,7 +9,7 @@
 1. 打开 [GitHub Releases](https://github.com/bi-boo/meeting-recorder-pro/releases)。
 2. 下载最新的 `MeetingRecorderPro_YYYYMMDD.dmg`。
 3. 打开 DMG，把 `会议录音 Pro.app` 拖到 `Applications`。
-4. 首次录音时授予麦克风权限；录制系统声音时，还需要授予屏幕与系统音频录制权限。
+4. 首次录音时授予麦克风权限；录制系统声音时，还需要授予「系统音频录制」权限（只录声音，不需要屏幕录制权限）。
 
 开发或测试包可能没有完成 notarization，macOS 拦截时需要在系统设置中手动放行；正式公开包应使用 Developer ID 签名并完成公证。
 
@@ -38,9 +38,9 @@
 
 ## 系统要求
 
-- macOS 13.0 (Ventura) 或更高版本
+- macOS 14.2 (Sonoma) 或更高版本
 - 当前预编译 DMG 面向 Apple Silicon (`arm64`)
-- 录制系统声音需要授予「屏幕录制」权限
+- 录制系统声音需要授予「系统音频录制」权限
 
 ## 隐私说明
 

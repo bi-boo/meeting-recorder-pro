@@ -2,7 +2,6 @@ import AVFoundation
 import AppKit
 import CoreAudio
 import Foundation
-import ScreenCaptureKit
 import ServiceManagement
 
 // MARK: - 音频输入设备模型
@@ -222,58 +221,6 @@ class AppSettings: ObservableObject {
         }
     }
 
-    /// 检测当前系统是否支持系统音频采集（需要 macOS 13.0+）
-    static var isSystemAudioSupported: Bool {
-        if #available(macOS 13.0, *) {
-            return true
-        }
-        return false
-    }
-
-    /// 检测当前是否拥有”屏幕录制”权限
-    static var hasScreenCapturePermission: Bool {
-        if #available(macOS 13.0, *) {
-            return CGPreflightScreenCaptureAccess()
-        }
-        return true
-    }
-
-    /// 触发系统原生权限申请弹窗 (用于确保应用出现在系统权限列表中)
-    static func requestScreenCapturePermission() {
-        if #available(macOS 14.2, *) {
-            // macOS 14.2+ 推荐先尝试触发内容获取
-            triggerScreenCapturePermissionCheck()
-            CGRequestScreenCaptureAccess()
-        } else if #available(macOS 10.15, *) {
-            // 旧版本直接调用此 API
-            CGRequestScreenCaptureAccess()
-        }
-    }
-
-    /// 【核心优化】主动触发 ScreenCaptureKit 的资源获取
-    /// 这会强制系统发现应用需要“屏幕录制”权限，从而将其加入权限列表，而不仅仅是弹窗
-    static func triggerScreenCapturePermissionCheck() {
-        if #available(macOS 13.0, *) {
-            // 获取可共享内容是一个轻量操作，但在未授权时会触发系统记录该应用
-            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) {
-                _, error in
-                if let error = error {
-                    LogManager.shared.debug(
-                        "ScreenCaptureKit 权限预检触发结果: \(error.localizedDescription)")
-                } else {
-                    LogManager.shared.debug("ScreenCaptureKit 权限预检触发成功")
-                }
-            }
-        }
-    }
-
-    /// 打开系统设置中的屏显录制权限页面
-    static func openScreenCaptureSettings() {
-        let url = URL(
-            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
-        NSWorkspace.shared.open(url)
-    }
-
     // MARK: - Initialization
     private init() {
         // 默认路径：沙盒 Documents/Recordings（与 App Sandbox 完全兼容）
@@ -324,12 +271,7 @@ class AppSettings: ObservableObject {
         if let savedAudioSource = UserDefaults.standard.string(forKey: "audioSource"),
             let source = AudioSource(rawValue: savedAudioSource)
         {
-            // 如果系统版本不支持，强制降级为麦克风模式
-            if AppSettings.isSystemAudioSupported || source == .microphone {
-                self.audioSource = source
-            } else {
-                self.audioSource = .microphone
-            }
+            self.audioSource = source
         } else {
             self.audioSource = .microphone  // 默认麦克风
         }

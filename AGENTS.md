@@ -141,6 +141,7 @@ scripts/recording_integration_test.py --app '/Applications/会议录音 Pro.app'
 
 - 录音、停止、转码、退出、权限和打包属于高风险路径，改动后必须跑完整 QA。
 - 不新增不必要的依赖。
+- 系统声音用 Core Audio 进程 tap 采集，最低系统版本 macOS 14.2，只需要「系统音频录制」权限。授权按应用自身归属：测试脚本必须用 `open` 启动应用，不得把应用当作脚本子进程直接运行，也不得给 `open` 加 `--stdout`/`--stderr`，否则系统不弹授权框也不认已有授权。授权状态通过 TCC 框架的非公开接口查询，改动相关代码前先读 [docs/capture-layer-proposal.md](docs/capture-layer-proposal.md)。
 - 不把构建产物、DMG、QA 目录、日志、`.env`、证书或同步冲突文件提交进 Git。
 - 不把 Sparkle 更新私钥提交进 Git；私钥默认保存在已忽略的 `config/sparkle_ed25519_private.pem`。
 - `SimpleRecorder/ThirdParty/lame/` 是 MP3 输出能力的一部分，改动时同步检查许可证和分发文档。

@@ -4,8 +4,8 @@
 <dict>
     <!--
         独立 DMG 分发版本不启用 App Sandbox。
-        PermissionFlow 的拖拽授权引导需要跟踪系统设置窗口，受 App Sandbox 限制无法稳定工作。
-        本项目不提交 Mac App Store；如果未来改为 MAS 上架，需要重新开启 sandbox 并为权限引导加原生兜底。
+        系统声音用 Core Audio 进程 tap 采集，并通过 TCC 框架查询「系统音频录制」授权状态，两者在 App Sandbox 下都没有验证过。
+        本项目不提交 Mac App Store。
     -->
     <key>com.apple.security.app-sandbox</key>
     <false/>

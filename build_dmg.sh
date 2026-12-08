@@ -271,13 +271,11 @@ cp "${PROJECT_DIR}/SimpleRecorder/ThirdParty/lame/COPYING" "${DMG_STAGING_DIR}/L
 cp "${PROJECT_DIR}/docs/lame-relinking.md" "${DMG_STAGING_DIR}/LAME-SOURCE-AND-RELINKING.md"
 cp "${LAME_SOURCE_ARCHIVE}" "${DMG_STAGING_DIR}/lame-3.100.tar.gz"
 
-PERMISSION_FLOW_LICENSE="${BUILD_DIR}/DerivedData/SourcePackages/checkouts/PermissionFlow/LICENSE"
 SPARKLE_LICENSE="${BUILD_DIR}/DerivedData/SourcePackages/checkouts/Sparkle/LICENSE"
-if [ ! -f "${PERMISSION_FLOW_LICENSE}" ] || [ ! -f "${SPARKLE_LICENSE}" ]; then
+if [ ! -f "${SPARKLE_LICENSE}" ]; then
     echo "未找到 Swift Package 许可证文件，停止打包以避免分发不完整。" >&2
     exit 1
 fi
-cp "${PERMISSION_FLOW_LICENSE}" "${DMG_STAGING_DIR}/PermissionFlow-LICENSE.txt"
 cp "${SPARKLE_LICENSE}" "${DMG_STAGING_DIR}/Sparkle-LICENSE.txt"
 ln -s /Applications "${DMG_STAGING_DIR}/Applications"
 hdiutil create -volname "${VOLUME_NAME}" -srcfolder "${DMG_STAGING_DIR}" -ov -format UDZO -fs HFS+ "${TEMP_DMG}"

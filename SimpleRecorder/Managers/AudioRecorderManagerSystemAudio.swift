@@ -4,21 +4,21 @@
 //
 //  职责范围：
 //  - 仅系统音 / 麦克风+系统音混合 录音通路搭建
-//  - SCStream 屏幕录制 API 启动与配置
-//  - 系统音采样格式转换（CMSampleBuffer → AVAudioPCMBuffer）
+//  - Core Audio 进程 tap 的创建、启动与销毁（SystemAudioTapCapture）
+//  - 系统音采样格式转换（tap 原始数据 → 48 kHz 单声道 AVAudioPCMBuffer）
 //  - 弹性缓冲队列（对抗系统音和麦克风的时钟漂移）
-//  - SCStream 错误回调处理
 //
 
 import AVFoundation
+import AppKit
+import CoreAudio
 import CoreMedia
 import Foundation
-import ScreenCaptureKit
+import os
 
 extension AudioRecorderManager {
 
     // MARK: - 仅系统音频录音配置
-    @available(macOS 13.0, *)
     @MainActor
     func setupSystemAudioOnlyRecording(startupGeneration: Int) async throws {
         setupRecordingMixer()
@@ -43,7 +43,6 @@ extension AudioRecorderManager {
     }
 
     // MARK: - 混合录音配置（麦克风 + 系统音频）
-    @available(macOS 13.0, *)
     @MainActor
     func setupMixedRecording(
         startupGeneration: Int,
@@ -85,9 +84,9 @@ extension AudioRecorderManager {
         }
 
         // 4. 启动系统音频采集。如果只是启动期重建 AVAudioEngine，
-        // 复用已在运行的 SCStream，避免不必要的停止和二次授权。
+        // 复用已在运行的系统音频采集，避免不必要的停止和重建。
         if reuseSystemAudioCapture {
-            guard systemAudioStream != nil, systemAudioOutput != nil else {
+            guard systemAudioCapture != nil else {
                 throw NSError(
                     domain: "AudioRecorder", code: -4,
                     userInfo: [NSLocalizedDescriptionKey: "无法复用系统音频采集链路"])
@@ -117,109 +116,62 @@ extension AudioRecorderManager {
     }
 
     // MARK: - 系统音频采集启动
-    @available(macOS 13.0, *)
     @MainActor
     func startSystemAudioCapture(startupGeneration: Int) async throws {
         guard isCaptureSetupCurrent(startupGeneration) else { throw CancellationError() }
 
         let captureGeneration = nextSystemAudioCaptureGeneration()
-        let configuration = SCStreamConfiguration()
-
-        // 【性能至上】配置精简，彻底解决外接鼠标卡顿问题
-        configuration.width = 2
-        configuration.height = 2
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 5)  // 极低帧率
-        configuration.showsCursor = false  // ！！！关键修复：禁止光标捕获，解决鼠标移动卡顿
-
-        // 启用音频采集
-        configuration.capturesAudio = true
-        configuration.sampleRate = 48000
-        configuration.channelCount = 1
         // 正常录音排除自己的音频，避免回声。QA 模式下需要捕获 runner 播放的测试音。
         #if QA_AUTOMATION
-            configuration.excludesCurrentProcessAudio = !QAAutomationRunner.isActive
+            let excludesOwnProcess = !QAAutomationRunner.isActive
         #else
-            configuration.excludesCurrentProcessAudio = true
+            let excludesOwnProcess = true
         #endif
 
-        let output: SystemAudioStreamOutput
-        let stream: SCStream
-
-        // 使用 macOS 14.2+ 的仅音频采集方式
-        if #available(macOS 14.2, *) {
-            // macOS 14.2+ 支持 audio-only 权限
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                true, onScreenWindowsOnly: false)
-            guard isCaptureSetupCurrent(startupGeneration) else { throw CancellationError() }
-
-            guard let display = content.displays.first else {
-                throw NSError(
-                    domain: "AudioRecorder", code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "无法获取显示器信息"])
-            }
-
-            // 排除当前应用程序（SimpleRecorder）的音频，避免回声；QA 模式需要捕获内置测试音。
-            #if QA_AUTOMATION
-                let excludedApplications = QAAutomationRunner.isActive
-                    ? []
-                    : content.applications.filter {
-                        $0.bundleIdentifier == Bundle.main.bundleIdentifier
-                    }
-            #else
-                let excludedApplications = content.applications.filter {
-                    $0.bundleIdentifier == Bundle.main.bundleIdentifier
-                }
-            #endif
-
-            let filter = SCContentFilter(
-                display: display,
-                excludingApplications: excludedApplications,
-                exceptingWindows: [])
-
-            output = SystemAudioStreamOutput { [weak self] sampleBuffer in
-                self?.handleSystemAudioSampleBuffer(
-                    sampleBuffer, captureGeneration: captureGeneration)
-            }
-
-            stream = SCStream(
-                filter: filter, configuration: configuration, delegate: self)
-        } else {
-            // macOS 13.0-14.1 回退方案：需要使用 display filter
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                false, onScreenWindowsOnly: false)
-            guard isCaptureSetupCurrent(startupGeneration) else { throw CancellationError() }
-
-            guard let display = content.displays.first else {
-                throw NSError(
-                    domain: "AudioRecorder", code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "无法获取显示器信息"])
-            }
-
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-
-            output = SystemAudioStreamOutput { [weak self] sampleBuffer in
-                self?.handleSystemAudioSampleBuffer(
-                    sampleBuffer, captureGeneration: captureGeneration)
-            }
-
-            stream = SCStream(
-                filter: filter, configuration: configuration, delegate: self)
+        let capture = SystemAudioTapCapture(
+            queue: systemAudioSampleQueue,
+            excludesOwnProcess: excludesOwnProcess
+        ) { [weak self] bufferList, format in
+            self?.handleSystemAudioTapBuffer(
+                bufferList, format: format, captureGeneration: captureGeneration)
         }
 
-        try stream.addStreamOutput(
-            output, type: .audio, sampleHandlerQueue: systemAudioSampleQueue)
-        try await stream.startCapture()
+        // 首次使用时系统会弹出「系统音频录制」授权框，用户做出选择前启动调用不返回，
+        // 所以放到后台线程并限时等待。
+        let statusBeforeStart = SystemAudioPermission.status
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        try await capture.startInBackground(
+            timeout: SystemAudioTapCapture.authorizationWaitTimeout)
+        LogManager.shared.info(
+            String(
+                format: "系统音频采集启动调用返回 | 耗时: %.2fs, 启动前授权: %@, 启动后授权: %@",
+                ProcessInfo.processInfo.systemUptime - startedAt,
+                String(describing: statusBeforeStart),
+                String(describing: SystemAudioPermission.status)))
 
         guard isCaptureSetupCurrent(startupGeneration) else {
-            try? await stream.stopCapture()
+            capture.stopInBackground()
             throw CancellationError()
         }
 
+        // 被拒绝时所有调用都返回成功，只是数据全零，必须另行确认授权状态。
+        if let status = SystemAudioPermission.status, status != .granted {
+            capture.stopInBackground()
+            throw SystemAudioTapCapture.CaptureError.notAuthorized
+        }
+
         // 所有 await 和代次校验完成后再发布到全局状态，防止已取消的旧 Task
-        // 覆盖新会话的 stream/output。
-        systemAudioOutput = output
-        systemAudioStream = stream
-        print("🔊 系统音频采集已启动")
+        // 覆盖新会话的采集对象。
+        systemAudioCapture = capture
+        LogManager.shared.info(
+            "系统音频采集已启动 | 格式: \(capture.formatDescription), 排除本进程: \(excludesOwnProcess)")
+    }
+
+    /// 停止并释放当前的系统音频采集。销毁聚合设备会等待音频线程，放到后台执行。
+    func stopSystemAudioCapture() {
+        let capture = systemAudioCapture
+        systemAudioCapture = nil
+        capture?.stopInBackground()
     }
 
     // MARK: - 系统音频缓存重置
@@ -283,35 +235,36 @@ extension AudioRecorderManager {
     }
 
     // MARK: - 处理系统音频样本
-    func handleSystemAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer, captureGeneration: Int) {
+    /// 在 systemAudioSampleQueue 上执行（tap 的 IOProc 被调度到该队列）。
+    func handleSystemAudioTapBuffer(
+        _ bufferList: UnsafePointer<AudioBufferList>,
+        format srcFormat: AVAudioFormat,
+        captureGeneration: Int
+    ) {
         // 如果已暂停，直接丢弃数据
         guard isCurrentSystemAudioGeneration(captureGeneration), !isPaused else { return }
 
-        guard CMSampleBufferIsValid(sampleBuffer),
-            let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer),
-            let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription)
-        else { return }
+        let source = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferList))
+        let bytesPerFrame = Int(srcFormat.streamDescription.pointee.mBytesPerFrame)
+        guard bytesPerFrame > 0, let firstBuffer = source.first else { return }
 
-        let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        let frameCount = AVAudioFrameCount(Int(firstBuffer.mDataByteSize) / bytesPerFrame)
         guard frameCount > 0 else { return }
-        // 只要 SCStream 持续回调就算系统声音采集存活；静音帧同样计数。
+        // 只要 tap 持续回调就算系统声音采集存活；没有声音播放时回调照常到达，数据为全零。
         capturedSystemAudioFrameCount.withLock { $0 += Int64(frameCount) }
-        guard let srcFormat = AVAudioFormat(streamDescription: asbd) else { return }
         let dstFormat = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
 
-        // 步骤 1：创建一个临时的中转 Buffer（局部变量分配足矣，无需在此处 deepCopy）
         guard let tempBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: frameCount)
         else { return }
         tempBuffer.frameLength = frameCount
-
-        let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
-            sampleBuffer,
-            at: 0,
-            frameCount: Int32(frameCount),
-            into: tempBuffer.mutableAudioBufferList
-        )
-
-        if status != noErr { return }
+        let destination = UnsafeMutableAudioBufferListPointer(tempBuffer.mutableAudioBufferList)
+        for index in 0..<min(source.count, destination.count) {
+            guard let sourceData = source[index].mData, let destinationData = destination[index].mData
+            else { continue }
+            memcpy(
+                destinationData, sourceData,
+                min(Int(source[index].mDataByteSize), Int(destination[index].mDataByteSize)))
+        }
 
         if srcFormat.isEqual(dstFormat) {
             self.enqueueSystemAudioBuffer(tempBuffer)
@@ -498,47 +451,363 @@ extension AudioRecorderManager {
 
 }
 
-// MARK: - SCStreamOutput 实现（系统音频采集回调）
+// MARK: - 系统音频录制授权
 
-@available(macOS 13.0, *)
-class SystemAudioStreamOutput: NSObject, SCStreamOutput {
-    private let onSampleBuffer: (CMSampleBuffer) -> Void
-
-    init(onSampleBuffer: @escaping (CMSampleBuffer) -> Void) {
-        self.onSampleBuffer = onSampleBuffer
-        super.init()
+/// 「系统音频录制」授权状态。系统没有公开的查询接口，被拒绝时采集调用全部成功、数据全零，
+/// 与「没有声音在播放」无法从内容区分，因此通过 TCC 框架查询。查询本身不会弹出授权框。
+enum SystemAudioPermission {
+    enum Status {
+        case granted
+        case denied
+        case undetermined
     }
 
-    func stream(
-        _ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
-        of type: SCStreamOutputType
-    ) {
-        // 只处理音频类型
-        guard type == .audio else { return }
+    private typealias PreflightFunction = @convention(c) (CFString, CFDictionary?) -> Int
 
-        // 检查 buffer 是否有效
-        guard CMSampleBufferIsValid(sampleBuffer) else { return }
+    private static let preflight: PreflightFunction? = {
+        guard
+            let handle = dlopen(
+                "/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW),
+            let symbol = dlsym(handle, "TCCAccessPreflight")
+        else {
+            LogManager.shared.warning("系统音频录制授权查询接口不可用，启动采集时不再预先判断授权状态")
+            return nil
+        }
+        return unsafeBitCast(symbol, to: PreflightFunction.self)
+    }()
 
-        onSampleBuffer(sampleBuffer)
+    /// 查询接口不可用时返回 nil，调用方按「未知」处理，不阻止录音。
+    static var status: Status? {
+        guard let preflight else { return nil }
+        switch preflight("kTCCServiceAudioCapture" as CFString, nil) {
+        case 0: return .granted
+        case 1: return .denied
+        default: return .undetermined
+        }
+    }
+
+    static func openSystemSettings() {
+        guard
+            let url = URL(
+                string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")
+        else { return }
+        NSWorkspace.shared.open(url)
     }
 }
 
-// MARK: - SCStreamDelegate 实现（系统音频采集错误处理）
-
-@available(macOS 13.0, *)
-extension AudioRecorderManager: SCStreamDelegate {
-    /// 系统音频采集流发生错误时的回调
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        // delegate 可能运行在 ScreenCaptureKit 内部队列；统一切主队列读取状态。
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self,
-                self.systemAudioStream === stream,
-                (self.recordingState == .recording || self.recordingState == .paused),
-                (self.currentAudioSource == .systemAudio || self.currentAudioSource == .both)
-            else { return }
-
-            LogManager.shared.error("系统音频采集流停止 | 错误: \(error.localizedDescription)")
-            self.handleRecordingInterruption(reason: .systemAudioStreamError(error))
+/// 切换到需要系统声音的录音来源前的授权引导。
+/// 被拒绝后系统不会再次弹框，设置里也没有现成的开关，所以第一次弹框前先说明要点「允许」。
+@MainActor
+enum SystemAudioPermissionGuide {
+    /// completion(true) 表示可以使用系统声音。
+    static func ensureAuthorized(completion: @escaping (Bool) -> Void) {
+        switch SystemAudioPermission.status {
+        case .granted, nil:
+            completion(true)
+        case .denied:
+            LogManager.shared.warning("系统音频录制权限已被拒绝，显示恢复指引")
+            showDeniedAlert()
+            completion(false)
+        case .undetermined:
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "需要「系统音频录制」权限"
+            alert.informativeText =
+                "录制电脑里播放的声音需要这项权限，应用只录声音，不录屏幕画面。\n\n点「继续」后系统会弹出授权框，请点「允许」。如果点了「不允许」，之后需要到系统设置里手动添加应用才能恢复。"
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "继续")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                completion(false)
+                return
+            }
+            LogManager.shared.info("触发系统音频录制授权")
+            // 短暂启动一次采集来触发系统授权框，得到回答后立即停止。
+            let probe = SystemAudioTapCapture(
+                queue: DispatchQueue(label: "com.meetingrecorderpro.systemAudioPermissionProbe"),
+                excludesOwnProcess: true
+            ) { _, _ in }
+            Task { @MainActor in
+                try? await probe.startInBackground(
+                    timeout: SystemAudioTapCapture.authorizationWaitTimeout)
+                probe.stopInBackground()
+                let status = SystemAudioPermission.status
+                LogManager.shared.info("系统音频录制授权结果 | \(String(describing: status))")
+                if status == .denied {
+                    showDeniedAlert()
+                }
+                completion(status == .granted)
+            }
         }
+    }
+
+    static func showDeniedAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "没有「系统音频录制」权限"
+        alert.informativeText =
+            "会议录音 Pro 没有这项权限，无法录制系统声音。\n\n恢复方法：打开“系统设置 - 隐私与安全性 - 录屏与系统录音”，在页面下方「仅系统录音」的列表里点“+”，选择“会议录音 Pro”并打开开关。系统会要求重新启动应用。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn {
+            SystemAudioPermission.openSystemSettings()
+        }
+    }
+}
+
+// MARK: - Core Audio 进程 tap 采集
+
+/// 用 Core Audio 进程 tap 采集系统声音：全局单声道 tap + 只挂 tap 的私有聚合设备 + IOProc。
+/// 只需要「系统音频录制」授权，不依赖具体输出设备，显示器睡眠和锁屏时继续出帧。
+final class SystemAudioTapCapture {
+    enum CaptureError: LocalizedError {
+        case failed(stage: String, status: OSStatus)
+        case formatUnavailable
+        case authorizationTimedOut
+        case notAuthorized
+        case alreadyUsed
+
+        var errorDescription: String? {
+            switch self {
+            case .failed(let stage, let status):
+                return "系统声音采集启动失败（\(stage)，错误码 \(status)）"
+            case .formatUnavailable:
+                return "无法读取系统声音的音频格式"
+            case .authorizationTimedOut:
+                return "等待「系统音频录制」授权超时。请在系统弹出的授权框中点「允许」，然后重新开始录音"
+            case .notAuthorized:
+                return
+                    "没有「系统音频录制」权限。请打开“系统设置 - 隐私与安全性 - 录屏与系统录音”，在「仅系统录音」下点“+”添加“会议录音 Pro”并打开开关，应用重新启动后再开始录音"
+            case .alreadyUsed:
+                return "系统声音采集对象不能重复启动"
+            }
+        }
+    }
+
+    typealias Handler = (UnsafePointer<AudioBufferList>, AVAudioFormat) -> Void
+
+    /// 授权框无人点击时的最长等待时间。
+    static let authorizationWaitTimeout: TimeInterval = 60
+
+    private let queue: DispatchQueue
+    private let excludesOwnProcess: Bool
+    private let handler: Handler
+    private let stateLock = NSLock()
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var aggregateID = AudioObjectID(kAudioObjectUnknown)
+    private var procID: AudioDeviceIOProcID?
+    private var isStarting = false
+    private var hasStarted = false
+    private var stopRequested = false
+    private(set) var formatDescription = "未知"
+
+    init(queue: DispatchQueue, excludesOwnProcess: Bool, handler: @escaping Handler) {
+        self.queue = queue
+        self.excludesOwnProcess = excludesOwnProcess
+        self.handler = handler
+    }
+
+    /// 在后台线程启动并限时等待。超时后迟到的启动结果会被自动拆除。
+    func startInBackground(timeout: TimeInterval) async throws {
+        let didFinish = OSAllocatedUnfairLock(initialState: false)
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result { try self.start() }
+                let isFirst = didFinish.withLock { finished -> Bool in
+                    guard !finished else { return false }
+                    finished = true
+                    return true
+                }
+                if isFirst {
+                    continuation.resume(with: result)
+                } else {
+                    self.stop()
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+                let isFirst = didFinish.withLock { finished -> Bool in
+                    guard !finished else { return false }
+                    finished = true
+                    return true
+                }
+                if isFirst {
+                    continuation.resume(throwing: CaptureError.authorizationTimedOut)
+                }
+            }
+        }
+    }
+
+    func stopInBackground() {
+        DispatchQueue.global(qos: .userInitiated).async { self.stop() }
+    }
+
+    /// 同步启动。首次使用时系统授权框得到回答之前不返回，不要在主线程调用。
+    func start() throws {
+        stateLock.lock()
+        guard !isStarting, !hasStarted, !stopRequested else {
+            stateLock.unlock()
+            throw CaptureError.alreadyUsed
+        }
+        isStarting = true
+        stateLock.unlock()
+
+        do {
+            try createAndStart()
+        } catch {
+            stateLock.lock()
+            isStarting = false
+            stateLock.unlock()
+            tearDown()
+            throw error
+        }
+
+        stateLock.lock()
+        isStarting = false
+        hasStarted = true
+        let shouldStop = stopRequested
+        stateLock.unlock()
+
+        if shouldStop {
+            tearDown()
+            throw CancellationError()
+        }
+    }
+
+    /// 启动尚未返回时只做标记，由 start() 在返回前自行拆除。
+    func stop() {
+        stateLock.lock()
+        stopRequested = true
+        let starting = isStarting
+        stateLock.unlock()
+        if !starting {
+            tearDown()
+        }
+    }
+
+    private func createAndStart() throws {
+        var excludedProcesses: [AudioObjectID] = []
+        if excludesOwnProcess {
+            if let ownProcess = Self.ownProcessObject() {
+                excludedProcesses = [ownProcess]
+            } else {
+                LogManager.shared.warning("无法取得本进程的音频对象，本次系统声音采集不排除应用自身的声音")
+            }
+        }
+
+        let description = CATapDescription(monoGlobalTapButExcludeProcesses: excludedProcesses)
+        description.uuid = UUID()
+        description.name = "MeetingRecorderPro System Audio"
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+
+        var newTapID = AudioObjectID(kAudioObjectUnknown)
+        var status = AudioHardwareCreateProcessTap(description, &newTapID)
+        guard status == noErr, newTapID != kAudioObjectUnknown else {
+            throw CaptureError.failed(stage: "创建 tap", status: status)
+        }
+        stateLock.lock()
+        tapID = newTapID
+        stateLock.unlock()
+
+        var streamDescription = AudioStreamBasicDescription()
+        var formatAddress = Self.globalAddress(kAudioTapPropertyFormat)
+        var formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        status = AudioObjectGetPropertyData(
+            newTapID, &formatAddress, 0, nil, &formatSize, &streamDescription)
+        guard status == noErr, let format = AVAudioFormat(streamDescription: &streamDescription)
+        else {
+            throw CaptureError.formatUnavailable
+        }
+        formatDescription =
+            "\(Int(format.sampleRate))Hz \(format.channelCount)ch"
+            + (format.isInterleaved ? " 交错" : " 非交错")
+
+        // 只挂 tap，不挂输出设备：采集不依赖具体输出设备，切换耳机或进入蓝牙通话模式时不需要重建。
+        // 不使用 tapautostart：它会让设备等到有声音播放才开始回调，与断流监测冲突。
+        let aggregateDescription: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "MeetingRecorderPro System Audio",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapListKey: [
+                [
+                    kAudioSubTapUIDKey: description.uuid.uuidString,
+                    kAudioSubTapDriftCompensationKey: true,
+                ]
+            ],
+        ]
+        var newAggregateID = AudioObjectID(kAudioObjectUnknown)
+        status = AudioHardwareCreateAggregateDevice(
+            aggregateDescription as CFDictionary, &newAggregateID)
+        guard status == noErr, newAggregateID != kAudioObjectUnknown else {
+            throw CaptureError.failed(stage: "创建聚合设备", status: status)
+        }
+        stateLock.lock()
+        aggregateID = newAggregateID
+        stateLock.unlock()
+
+        // 传入调度队列后回调在该队列上同步执行，与格式转换器的重置操作保持互斥。
+        var newProcID: AudioDeviceIOProcID?
+        let handler = self.handler
+        status = AudioDeviceCreateIOProcIDWithBlock(&newProcID, newAggregateID, queue) {
+            _, inputData, _, _, _ in
+            handler(inputData, format)
+        }
+        guard status == noErr, let newProcID else {
+            throw CaptureError.failed(stage: "创建 IOProc", status: status)
+        }
+        stateLock.lock()
+        procID = newProcID
+        stateLock.unlock()
+
+        status = AudioDeviceStart(newAggregateID, newProcID)
+        guard status == noErr else {
+            throw CaptureError.failed(stage: "启动设备", status: status)
+        }
+    }
+
+    private func tearDown() {
+        stateLock.lock()
+        let currentProcID = procID
+        let currentAggregateID = aggregateID
+        let currentTapID = tapID
+        procID = nil
+        aggregateID = AudioObjectID(kAudioObjectUnknown)
+        tapID = AudioObjectID(kAudioObjectUnknown)
+        stateLock.unlock()
+
+        if let currentProcID, currentAggregateID != kAudioObjectUnknown {
+            AudioDeviceStop(currentAggregateID, currentProcID)
+            AudioDeviceDestroyIOProcID(currentAggregateID, currentProcID)
+        }
+        if currentAggregateID != kAudioObjectUnknown {
+            AudioHardwareDestroyAggregateDevice(currentAggregateID)
+        }
+        if currentTapID != kAudioObjectUnknown {
+            AudioHardwareDestroyProcessTap(currentTapID)
+        }
+    }
+
+    private static func globalAddress(_ selector: AudioObjectPropertySelector)
+        -> AudioObjectPropertyAddress
+    {
+        AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func ownProcessObject() -> AudioObjectID? {
+        var address = globalAddress(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        var pid = getpid()
+        var processObject = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address,
+            UInt32(MemoryLayout<pid_t>.size), &pid, &size, &processObject)
+        guard status == noErr, processObject != kAudioObjectUnknown else { return nil }
+        return processObject
     }
 }

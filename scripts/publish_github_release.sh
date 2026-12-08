@@ -174,7 +174,6 @@ DMG_NOTICE_FILES=(
     "LAME-COPYING.txt"
     "LAME-SOURCE-AND-RELINKING.md"
     "lame-3.100.tar.gz"
-    "PermissionFlow-LICENSE.txt"
     "Sparkle-LICENSE.txt"
 )
 SOURCE_NOTICE_FILES=(
@@ -183,7 +182,6 @@ SOURCE_NOTICE_FILES=(
     "$ROOT_DIR/SimpleRecorder/ThirdParty/lame/COPYING"
     "$ROOT_DIR/docs/lame-relinking.md"
     "$LAME_SOURCE_ARCHIVE"
-    "$ROOT_DIR/build/DerivedData/SourcePackages/checkouts/PermissionFlow/LICENSE"
     "$ROOT_DIR/build/DerivedData/SourcePackages/checkouts/Sparkle/LICENSE"
 )
 for index in "${!DMG_NOTICE_FILES[@]}"; do
@@ -229,14 +227,14 @@ SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
 cat > "$NOTES_PATH" <<EOF
 ## 会议录音 Pro ${VERSION}
 
-- 支持系统：macOS 13.0+
+- 支持系统：macOS 14.2+
 - 架构：Apple Silicon (arm64)
 - 构建号：${BUILD_VERSION}
 - 功能：麦克风、系统声音、混合录音、定时录音、M4A/MP3 输出
 - 权限：麦克风；选择系统声音时需屏幕与系统音频录制权限
 - 隐私：录音仅保存在本地，不上传录音、不收集遥测；仅访问 GitHub Releases 检查更新
 - SHA256: \`${SHA256}\`
-- 第三方组件：PermissionFlow、Sparkle、LAME；LAME 3.100 完整源码包同时位于 DMG 和本 Release 的 \`lame-3.100.tar.gz\`
+- 第三方组件：Sparkle、LAME；LAME 3.100 完整源码包同时位于 DMG 和本 Release 的 \`lame-3.100.tar.gz\`
 EOF
 
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then

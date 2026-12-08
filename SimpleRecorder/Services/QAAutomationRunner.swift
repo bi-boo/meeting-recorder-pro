@@ -10,7 +10,6 @@
 import AppKit
 import AVFoundation
 import Foundation
-import ScreenCaptureKit
 
 final class QAAutomationRunner {
     static private(set) var isActive = false
@@ -497,31 +496,13 @@ final class QAAutomationRunner {
     /// 系统声音场景共用的前置条件；不满足时返回对应的 skipped 结果。
     @MainActor
     private func systemAudioPrerequisiteSkip(name: String, startedAt: Date) async -> QAStepResult? {
-        guard AppSettings.isSystemAudioSupported else {
+        // 未决定时不跳过：录音启动会触发系统授权框，由运行 QA 的人点「允许」。
+        guard SystemAudioPermission.status != .denied else {
             return skippedStep(
                 name: name,
                 startedAt: startedAt,
-                message: "当前 macOS 不支持 ScreenCaptureKit 系统音频采集"
-            )
-        }
-
-        guard AppSettings.hasScreenCapturePermission else {
-            AppSettings.requestScreenCapturePermission()
-            return skippedStep(
-                name: name,
-                startedAt: startedAt,
-                message: "缺少屏幕录制权限，已触发系统权限申请；授权后重新运行脚本可自动验证",
-                details: ["permission": "screen_capture_missing"]
-            )
-        }
-
-        let availability = await screenCaptureDisplayAvailability()
-        guard availability.isAvailable else {
-            return skippedStep(
-                name: name,
-                startedAt: startedAt,
-                message: "当前自动化进程无法枚举可录制显示器，系统音频场景留待有 display 的环境验证",
-                details: availability.details
+                message: "系统音频录制权限已被拒绝；在系统设置「仅系统录音」里添加本应用后重新运行脚本",
+                details: ["permission": "system_audio_capture_denied"]
             )
         }
         return nil
@@ -706,32 +687,8 @@ final class QAAutomationRunner {
         promptURLs: [URL]
     ) async -> QAStepResult {
         let startedAt = Date()
-        guard AppSettings.isSystemAudioSupported else {
-            return skippedStep(
-                name: name,
-                startedAt: startedAt,
-                message: "当前 macOS 不支持 ScreenCaptureKit 系统音频采集"
-            )
-        }
-
-        guard AppSettings.hasScreenCapturePermission else {
-            AppSettings.requestScreenCapturePermission()
-            return skippedStep(
-                name: name,
-                startedAt: startedAt,
-                message: "缺少屏幕录制权限，已触发系统权限申请；授权后重新运行脚本可自动验证",
-                details: ["permission": "screen_capture_missing"]
-            )
-        }
-
-        let availability = await screenCaptureDisplayAvailability()
-        guard availability.isAvailable else {
-            return skippedStep(
-                name: name,
-                startedAt: startedAt,
-                message: "当前自动化进程无法枚举可录制显示器，系统音频场景留待有 display 的环境验证",
-                details: availability.details
-            )
+        if let skipped = await systemAudioPrerequisiteSkip(name: name, startedAt: startedAt) {
+            return skipped
         }
 
         return await runAudibleRecordingStep(
@@ -812,37 +769,6 @@ final class QAAutomationRunner {
                 uniquingKeysWith: { _, new in new }),
             recordings: recordings
         )
-    }
-
-    @MainActor
-    private func screenCaptureDisplayAvailability() async -> (
-        isAvailable: Bool, details: [String: String]
-    ) {
-        guard AppSettings.isSystemAudioSupported else {
-            return (false, ["screenCapture": "unsupported"])
-        }
-
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                false,
-                onScreenWindowsOnly: false
-            )
-            return (
-                !content.displays.isEmpty,
-                [
-                    "displayCount": "\(content.displays.count)",
-                    "windowCount": "\(content.windows.count)",
-                    "applicationCount": "\(content.applications.count)",
-                ]
-            )
-        } catch {
-            return (
-                false,
-                [
-                    "screenCaptureError": error.localizedDescription
-                ]
-            )
-        }
     }
 
     @MainActor

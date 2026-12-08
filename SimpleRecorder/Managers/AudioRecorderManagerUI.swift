@@ -238,14 +238,7 @@ extension AudioRecorderManager {
     /// 拆除当前采集链路但保留文件写入器。系统声音采集流一并停止，重连时重新建立。
     func tearDownCaptureForReconnection() {
         prepareAudioEngineForNewRecording()
-        if #available(macOS 13.0, *) {
-            let stream = systemAudioStream
-            systemAudioStream = nil
-            systemAudioOutput = nil
-            Task {
-                try? await stream?.stopCapture()
-            }
-        }
+        stopSystemAudioCapture()
     }
 
     /// - Parameter firstDelay: 第一次尝试前的等待时间；不传时按自动重试策略。

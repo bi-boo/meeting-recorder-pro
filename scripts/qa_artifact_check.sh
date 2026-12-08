@@ -137,7 +137,7 @@ fi
 if [[ -f "$LOG_FILE" ]]; then
   echo
   echo "== Recent recording log lines =="
-  tail -n 240 "$LOG_FILE" | rg 'ERROR|CRITICAL|启动失败|写入失败|录音中断|录音已保存|丢帧|SCStream|系统音频|权限' || true
+  tail -n 240 "$LOG_FILE" | rg 'ERROR|CRITICAL|启动失败|写入失败|录音中断|录音已保存|丢帧|系统音频|权限' || true
 else
   echo
   echo "Log file not found: $LOG_FILE"
