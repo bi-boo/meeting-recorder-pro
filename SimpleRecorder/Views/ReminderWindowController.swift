@@ -501,7 +501,7 @@ class ReminderWindowController: NSObject {
                         self?.showNextQueuedTimerReminder()
                     }
                 ),
-                height: 150,
+                height: 185,
                 autoDismissAfter: 60
             )
         }
@@ -877,6 +877,7 @@ struct RecordingStartFailedView: View {
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
 
             Button(action: onDismiss) {
                 Text("知道了")

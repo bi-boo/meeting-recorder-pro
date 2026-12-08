@@ -119,7 +119,7 @@ extension AudioRecorderManager {
         } catch {
             setAcceptingAudioBuffers(false)
             LogManager.shared.error("麦克风录音启动失败 | 错误: \(error.localizedDescription)")
-            showRecordingStartFailedNotification(message: "麦克风录音未能开始：\(error.localizedDescription)")
+            showRecordingStartFailedNotification(message: error.localizedDescription)
 
             // 轻量级清理：只清理本次录音创建的资源，不调用 reset() 避免破坏引擎状态
             // 移除可能已安装的 tap
@@ -223,8 +223,7 @@ extension AudioRecorderManager {
             }
             setAcceptingAudioBuffers(false)
             LogManager.shared.error("系统音频录音启动失败 | 错误: \(error.localizedDescription)")
-            showRecordingStartFailedNotification(
-                message: "\(currentAudioSource.displayName)录音未能开始：\(error.localizedDescription)")
+            showRecordingStartFailedNotification(message: error.localizedDescription)
 
             // 轻量级清理：只清理本次录音创建的资源
             // 移除可能已安装的 tap

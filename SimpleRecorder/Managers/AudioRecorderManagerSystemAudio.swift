@@ -128,6 +128,15 @@ extension AudioRecorderManager {
             let excludesOwnProcess = true
         #endif
 
+        // 先向系统请求授权：未决定时由它弹出授权框并等用户选择，已决定时立即返回。
+        // 被拒绝时采集调用仍然全部成功、只是数据全零，所以必须在这里拦住。
+        if let isAuthorized = try await SystemAudioPermission.request(
+            timeout: SystemAudioPermission.authorizationWaitTimeout)
+        {
+            guard isCaptureSetupCurrent(startupGeneration) else { throw CancellationError() }
+            guard isAuthorized else { throw SystemAudioTapCapture.CaptureError.notAuthorized }
+        }
+
         let capture = SystemAudioTapCapture(
             queue: systemAudioSampleQueue,
             excludesOwnProcess: excludesOwnProcess
@@ -136,28 +145,14 @@ extension AudioRecorderManager {
                 bufferList, format: format, captureGeneration: captureGeneration)
         }
 
-        // 首次使用时系统会弹出「系统音频录制」授权框，用户做出选择前启动调用不返回，
+        // 授权查询接口不可用时，系统授权框会在这一步弹出，用户做出选择前调用不返回，
         // 所以放到后台线程并限时等待。
-        let statusBeforeStart = SystemAudioPermission.status
-        let startedAt = ProcessInfo.processInfo.systemUptime
         try await capture.startInBackground(
-            timeout: SystemAudioTapCapture.authorizationWaitTimeout)
-        LogManager.shared.info(
-            String(
-                format: "系统音频采集启动调用返回 | 耗时: %.2fs, 启动前授权: %@, 启动后授权: %@",
-                ProcessInfo.processInfo.systemUptime - startedAt,
-                String(describing: statusBeforeStart),
-                String(describing: SystemAudioPermission.status)))
+            timeout: SystemAudioPermission.authorizationWaitTimeout)
 
         guard isCaptureSetupCurrent(startupGeneration) else {
             capture.stopInBackground()
             throw CancellationError()
-        }
-
-        // 被拒绝时所有调用都返回成功，只是数据全零，必须另行确认授权状态。
-        if let status = SystemAudioPermission.status, status != .granted {
-            capture.stopInBackground()
-            throw SystemAudioTapCapture.CaptureError.notAuthorized
         }
 
         // 所有 await 和代次校验完成后再发布到全局状态，防止已取消的旧 Task
@@ -453,8 +448,8 @@ extension AudioRecorderManager {
 
 // MARK: - 系统音频录制授权
 
-/// 「系统音频录制」授权状态。系统没有公开的查询接口，被拒绝时采集调用全部成功、数据全零，
-/// 与「没有声音在播放」无法从内容区分，因此通过 TCC 框架查询。查询本身不会弹出授权框。
+/// 「系统音频录制」授权。系统没有公开的查询接口，被拒绝时采集调用全部成功、数据全零，
+/// 与「没有声音在播放」无法从内容区分，因此通过 TCC 框架查询和请求。
 enum SystemAudioPermission {
     enum Status {
         case granted
@@ -462,27 +457,72 @@ enum SystemAudioPermission {
         case undetermined
     }
 
-    private typealias PreflightFunction = @convention(c) (CFString, CFDictionary?) -> Int
+    /// 授权框无人点击时的最长等待时间。
+    static let authorizationWaitTimeout: TimeInterval = 60
 
-    private static let preflight: PreflightFunction? = {
-        guard
-            let handle = dlopen(
-                "/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW),
-            let symbol = dlsym(handle, "TCCAccessPreflight")
-        else {
-            LogManager.shared.warning("系统音频录制授权查询接口不可用，启动采集时不再预先判断授权状态")
-            return nil
+    private typealias PreflightFunction = @convention(c) (CFString, CFDictionary?) -> Int
+    private typealias RequestFunction =
+        @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (Bool) -> Void) -> Void
+
+    private static let service = "kTCCServiceAudioCapture" as CFString
+
+    private static let framework: UnsafeMutableRawPointer? = {
+        let handle = dlopen(
+            "/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
+        if handle == nil {
+            LogManager.shared.warning("TCC 框架不可用，无法查询系统音频录制授权状态")
         }
+        return handle
+    }()
+
+    private static let preflightFunction: PreflightFunction? = {
+        guard let framework, let symbol = dlsym(framework, "TCCAccessPreflight") else { return nil }
         return unsafeBitCast(symbol, to: PreflightFunction.self)
     }()
 
-    /// 查询接口不可用时返回 nil，调用方按「未知」处理，不阻止录音。
+    private static let requestFunction: RequestFunction? = {
+        guard let framework, let symbol = dlsym(framework, "TCCAccessRequest") else { return nil }
+        return unsafeBitCast(symbol, to: RequestFunction.self)
+    }()
+
+    /// 同步查询，不弹授权框。结果在进程内有缓存：用户通过 `request` 做出选择后会刷新，
+    /// 通过其他途径（例如直接启动采集触发的授权框）做出选择后不会刷新。
+    /// 只用于决定要不要显示引导，是否允许录音以 `request` 的结果为准。
+    /// 接口不可用时返回 nil，调用方按「未知」处理，不阻止录音。
     static var status: Status? {
-        guard let preflight else { return nil }
-        switch preflight("kTCCServiceAudioCapture" as CFString, nil) {
+        guard let preflightFunction else { return nil }
+        switch preflightFunction(service, nil) {
         case 0: return .granted
         case 1: return .denied
         default: return .undetermined
+        }
+    }
+
+    /// 向系统请求授权并返回实时结果。未决定时系统弹出授权框，等用户选择后返回；
+    /// 已决定时立即返回。接口不可用时返回 nil；授权框无人点击超过 timeout 时抛出超时错误。
+    static func request(timeout: TimeInterval) async throws -> Bool? {
+        guard let requestFunction else { return nil }
+        let didFinish = OSAllocatedUnfairLock(initialState: false)
+        func claim() -> Bool {
+            didFinish.withLock { finished -> Bool in
+                guard !finished else { return false }
+                finished = true
+                return true
+            }
+        }
+        return try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Bool?, Error>) in
+            requestFunction(service, nil) { isAuthorized in
+                if claim() {
+                    continuation.resume(returning: isAuthorized)
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+                if claim() {
+                    continuation.resume(
+                        throwing: SystemAudioTapCapture.CaptureError.authorizationTimedOut)
+                }
+            }
         }
     }
 
@@ -521,22 +561,22 @@ enum SystemAudioPermissionGuide {
                 completion(false)
                 return
             }
-            LogManager.shared.info("触发系统音频录制授权")
-            // 短暂启动一次采集来触发系统授权框，得到回答后立即停止。
-            let probe = SystemAudioTapCapture(
-                queue: DispatchQueue(label: "com.meetingrecorderpro.systemAudioPermissionProbe"),
-                excludesOwnProcess: true
-            ) { _, _ in }
+            LogManager.shared.info("请求系统音频录制授权")
             Task { @MainActor in
-                try? await probe.startInBackground(
-                    timeout: SystemAudioTapCapture.authorizationWaitTimeout)
-                probe.stopInBackground()
-                let status = SystemAudioPermission.status
-                LogManager.shared.info("系统音频录制授权结果 | \(String(describing: status))")
-                if status == .denied {
-                    showDeniedAlert()
+                do {
+                    let isAuthorized = try await SystemAudioPermission.request(
+                        timeout: SystemAudioPermission.authorizationWaitTimeout)
+                    LogManager.shared.info(
+                        "系统音频录制授权结果 | \(String(describing: isAuthorized))")
+                    if isAuthorized == false {
+                        showDeniedAlert()
+                    }
+                    // 请求接口不可用（nil）时放行，授权框会在第一次录音时由系统弹出。
+                    completion(isAuthorized ?? true)
+                } catch {
+                    LogManager.shared.warning("系统音频录制授权未完成 | \(error.localizedDescription)")
+                    completion(false)
                 }
-                completion(status == .granted)
             }
         }
     }
@@ -575,10 +615,9 @@ final class SystemAudioTapCapture {
             case .formatUnavailable:
                 return "无法读取系统声音的音频格式"
             case .authorizationTimedOut:
-                return "等待「系统音频录制」授权超时。请在系统弹出的授权框中点「允许」，然后重新开始录音"
+                return "等待授权超时。请在系统弹窗里点「允许」后重新开始录音。"
             case .notAuthorized:
-                return
-                    "没有「系统音频录制」权限。请打开“系统设置 - 隐私与安全性 - 录屏与系统录音”，在「仅系统录音」下点“+”添加“会议录音 Pro”并打开开关，应用重新启动后再开始录音"
+                return "没有「系统音频录制」权限。在菜单里重新选择一次录音来源，可以查看恢复方法。"
             case .alreadyUsed:
                 return "系统声音采集对象不能重复启动"
             }
@@ -586,9 +625,6 @@ final class SystemAudioTapCapture {
     }
 
     typealias Handler = (UnsafePointer<AudioBufferList>, AVAudioFormat) -> Void
-
-    /// 授权框无人点击时的最长等待时间。
-    static let authorizationWaitTimeout: TimeInterval = 60
 
     private let queue: DispatchQueue
     private let excludesOwnProcess: Bool
