@@ -164,11 +164,72 @@ extension AudioRecorderManager {
                     }
                 }
             }
+            enqueuedEndFrame.withLock { $0 = pts.value + Int64(bufferCopy.frameLength) }
             return true
         }
 
         if !didEnqueue {
             incrementDroppedFrameCount()
+        }
+    }
+
+    // MARK: - 中断空档补静音
+
+    /// 把中断空档按静音排进写入队列。调用方保证此时没有其他音频在排队（写入门禁关闭、
+    /// 重连门禁未放行），所以这里可以等写入器就绪，不必像实时音频那样丢帧。
+    func enqueueSilenceToWriter(startFrame: Int64, frameCount: Int64) {
+        guard frameCount > 0, let writer = assetWriter, let input = assetWriterInput else { return }
+        let chunkFrames: AVAudioFrameCount = 4800
+        guard let silence = AVAudioPCMBuffer(pcmFormat: recordingFormat, frameCapacity: chunkFrames)
+        else { return }
+        silence.frameLength = chunkFrames
+        if let channels = silence.floatChannelData {
+            for channel in 0..<Int(recordingFormat.channelCount) {
+                memset(channels[channel], 0, Int(chunkFrames) * MemoryLayout<Float>.size)
+            }
+        }
+        let timescale = Int32(recordingFormat.sampleRate)
+        let payload = QueuedAudioBufferWrite(
+            manager: self,
+            buffer: silence,
+            pts: CMTime(value: startFrame, timescale: timescale),
+            writer: writer,
+            input: input
+        )
+
+        writingQueue.async {
+            guard let self = payload.manager else { return }
+            if !self.isWriterStarted {
+                payload.writer.startSession(atSourceTime: .zero)
+                self.isWriterStarted = true
+            }
+
+            var written: Int64 = 0
+            while written < frameCount {
+                guard payload.writer.status == .writing else { break }
+                let frames = min(Int64(chunkFrames), frameCount - written)
+                payload.buffer.frameLength = AVAudioFrameCount(frames)
+
+                // 每块最多等 1 秒；写入器长时间不就绪时放弃剩余静音，不阻塞后面的真实音频。
+                var waitedSlices = 0
+                while !payload.input.isReadyForMoreMediaData, waitedSlices < 500 {
+                    usleep(2000)
+                    waitedSlices += 1
+                }
+                guard payload.input.isReadyForMoreMediaData,
+                    let sampleBuffer = self.createSampleBuffer(
+                        from: payload.buffer,
+                        pts: CMTime(value: payload.pts.value + written, timescale: timescale)
+                    ),
+                    payload.input.append(sampleBuffer)
+                else { break }
+                written += frames
+            }
+
+            if written < frameCount {
+                LogManager.shared.warning(
+                    "中断空档静音未能全部写入 | 已写入帧: \(written), 目标帧: \(frameCount)")
+            }
         }
     }
 

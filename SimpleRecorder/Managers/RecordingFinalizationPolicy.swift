@@ -46,6 +46,28 @@ enum RecordingAutomaticRestartPolicy {
     }
 }
 
+/// 采集侧中断（设备变化、断流、系统声音异常）后在同一个文件里继续录音：
+/// 文件不关闭，重建采集链路，中间空档按真实时长补静音，文件时间轴与会议进程一致。
+enum RecordingCaptureReconnectionPolicy {
+    /// 重连成功后需要补写的静音帧数。
+    /// - writtenFrames: 已排进写入队列的帧数，补写从这里接上。
+    /// - gapDuration: 从发现中断到采集恢复经过的时间。
+    /// - recordedDuration: 按墙上时钟计算的录音时长（不含暂停）。断流类中断在被发现之前
+    ///   就已经停止出帧，只按 gapDuration 会少补这一段，所以取两者中较长的一个。
+    static func silenceFrameCount(
+        writtenFrames: Int64,
+        gapDuration: TimeInterval,
+        recordedDuration: TimeInterval,
+        sampleRate: Double
+    ) -> Int64 {
+        guard sampleRate > 0 else { return 0 }
+        let gapFrames = Int64((max(0, gapDuration) * sampleRate).rounded())
+        let wallClockFrames = Int64((max(0, recordedDuration) * sampleRate).rounded())
+        let targetFrames = max(writtenFrames + gapFrames, wallClockFrames)
+        return max(0, targetFrames - max(0, writtenFrames))
+    }
+}
+
 enum RecordingPermissionPolicy {
     static func requiresMicrophonePermission(isSystemAudioOnly: Bool) -> Bool {
         !isSystemAudioOnly

@@ -172,29 +172,305 @@ extension AudioRecorderManager {
 
     // MARK: - 录音中断处理
 
-    /// 统一的录音中断处理：保存当前段，然后自动开始新一段录音。
-    /// 用户主动停止（含到达时长上限）不经过这里，所以不会被自动续录。
+    /// 统一的录音中断处理。
+    /// - 采集侧中断（设备变化、断流、系统声音异常）：文件不关闭，重建采集后在同一个文件里继续，
+    ///   中间空档补静音。
+    /// - 磁盘不足、写入失败：文件已无法继续写入，保存后自动开始新一段录音。
+    /// 用户主动停止（含到达时长上限）不经过这里。
     /// - Parameter reason: 中断原因
     func handleRecordingInterruption(reason: RecordingInterruptionReason) {
-        // 防止重复处理
-        guard !isHandlingInterruption else {
-            LogManager.shared.warning("中断处理正在进行中，忽略重复调用")
-            return
-        }
-        // 正在停止说明用户已经主动结束，这时的设备或引擎变化不需要保存，也不能续录。
+        // 正在停止说明用户已经主动结束，这时的设备或引擎变化不需要处理。
         guard recordingState == .recording || recordingState == .paused else {
             LogManager.shared.info("非录音状态，忽略中断处理 | 当前状态: \(recordingState)")
             return
         }
 
+        guard reason.canContinueInSameFile else {
+            // 文件写不下去时，正在进行的采集重连已没有意义。
+            cancelCaptureReconnection()
+            guard !isHandlingInterruption else {
+                LogManager.shared.warning("中断处理正在进行中，忽略重复调用")
+                return
+            }
+            isHandlingInterruption = true
+            LogManager.shared.error(
+                "录音中断 | 原因: \(reason.localizedDescription) | 保存后将自动开始新一段录音")
+            saveInterruptedRecording { [weak self] in
+                guard let self = self else { return }
+                self.isHandlingInterruption = false
+                self.scheduleAutomaticRestart(after: reason, attempt: 1)
+            }
+            return
+        }
+
+        // 防止重复处理：重连期间的设备回调由重连流程在重建时统一吸收。
+        guard !isHandlingInterruption, !captureRebuildPendingOnResume else {
+            LogManager.shared.warning("中断处理正在进行中，忽略重复调用")
+            return
+        }
+
+        if recordingState == .paused {
+            // 暂停时不替用户恢复录音：先释放失效的采集链路，继续时再重建。
+            LogManager.shared.warning(
+                "录音中断 | 原因: \(reason.localizedDescription) | 当前已暂停，继续录音时在同一文件内恢复采集")
+            captureRebuildPendingOnResume = true
+            captureReconnectionReason = reason
+            tearDownCaptureForReconnection()
+            return
+        }
+
         isHandlingInterruption = true
-        LogManager.shared.error("录音中断 | 原因: \(reason.localizedDescription) | 保存后将自动开始新一段录音")
+        LogManager.shared.error(
+            "录音中断 | 原因: \(reason.localizedDescription) | 文件保持打开，将在同一文件内恢复采集")
+        beginCaptureReconnection(reason: reason)
+    }
+
+    // MARK: - 中断后在同一文件内重连采集
+
+    /// 采集配置的异步步骤（系统声音授权、启动采集）用它确认自己没有过期：
+    /// 录音启动期和中断后重连期共用同一个代次。
+    func isCaptureSetupCurrent(_ generation: Int) -> Bool {
+        guard recordingStartupGeneration == generation else { return false }
+        return recordingState == .starting
+            || (recordingState == .recording && isReconnectingCapture)
+    }
+
+    /// 拆除当前采集链路但保留文件写入器。系统声音采集流一并停止，重连时重新建立。
+    func tearDownCaptureForReconnection() {
+        prepareAudioEngineForNewRecording()
+        if #available(macOS 13.0, *) {
+            let stream = systemAudioStream
+            systemAudioStream = nil
+            systemAudioOutput = nil
+            Task {
+                try? await stream?.stopCapture()
+            }
+        }
+    }
+
+    /// - Parameter firstDelay: 第一次尝试前的等待时间；不传时按自动重试策略。
+    ///   暂停后继续时设备早已稳定，传 0 立即重建。
+    func beginCaptureReconnection(
+        reason: RecordingInterruptionReason,
+        firstDelay: TimeInterval? = nil
+    ) {
+        isReconnectingCapture = true
+        captureReconnectionReason = reason
+        captureReconnectionStartedAt = ProcessInfo.processInfo.systemUptime
+        // 先关门禁再拆链路：此后 tap 不再推进帧计数，补静音的起点才是确定的。
+        captureReconnectionGate.withLock { $0 = true }
+        engineConfigurationEvaluationWorkItem?.cancel()
+        engineConfigurationEvaluationWorkItem = nil
+        engineConfigurationEvaluationGeneration += 1
+
+        tearDownCaptureForReconnection()
+        scheduleCaptureReconnection(reason: reason, attempt: 1, delayOverride: firstDelay)
+    }
+
+    private func scheduleCaptureReconnection(
+        reason: RecordingInterruptionReason,
+        attempt: Int,
+        delayOverride: TimeInterval? = nil
+    ) {
+        captureReconnectionWorkItem?.cancel()
+        recordingStartupGeneration += 1
+        let generation = recordingStartupGeneration
+
+        guard let policyDelay = RecordingAutomaticRestartPolicy.delay(forAttempt: attempt) else {
+            failCaptureReconnection(reason: reason)
+            return
+        }
+        let delay = delayOverride ?? policyDelay
+
+        LogManager.shared.info(
+            "将在 \(String(format: "%.0f", delay)) 秒后重建采集链路 | 第 \(attempt) 次尝试")
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isCaptureSetupCurrent(generation) else { return }
+            self.captureReconnectionWorkItem = nil
+            Task { @MainActor in
+                await self.attemptCaptureReconnection(
+                    reason: reason, attempt: attempt, generation: generation)
+            }
+        }
+        captureReconnectionWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    @MainActor
+    private func attemptCaptureReconnection(
+        reason: RecordingInterruptionReason,
+        attempt: Int,
+        generation: Int
+    ) async {
+        guard isCaptureSetupCurrent(generation) else { return }
+
+        startupObservedFrameCount.withLock { $0 = 0 }
+        capturedMicrophoneFrameCount.withLock { $0 = 0 }
+        let systemAudioFramesBefore = capturedSystemAudioFrameCount.withLock { $0 }
+
+        do {
+            switch currentAudioSource {
+            case .microphone:
+                try setupMicrophoneOnlyRecording()
+            case .systemAudio:
+                try await setupSystemAudioOnlyRecording(startupGeneration: generation)
+            case .both:
+                try await setupMixedRecording(startupGeneration: generation)
+            }
+            guard isCaptureSetupCurrent(generation) else { return }
+            try audioEngine.start()
+        } catch {
+            guard isCaptureSetupCurrent(generation) else {
+                LogManager.shared.info("忽略已取消的采集重连任务")
+                return
+            }
+            LogManager.shared.warning(
+                "重建采集链路失败 | 第 \(attempt) 次尝试, 错误: \(error.localizedDescription)")
+            tearDownCaptureForReconnection()
+            scheduleCaptureReconnection(reason: reason, attempt: attempt + 1)
+            return
+        }
+
+        verifyCaptureReconnection(
+            reason: reason,
+            attempt: attempt,
+            generation: generation,
+            systemAudioFramesBefore: systemAudioFramesBefore,
+            startedAt: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    /// 新链路必须真的在出帧才算恢复：引擎在运行、输入格式稳定、各路输入都有新增帧。
+    private func verifyCaptureReconnection(
+        reason: RecordingInterruptionReason,
+        attempt: Int,
+        generation: Int,
+        systemAudioFramesBefore: Int64,
+        startedAt: TimeInterval
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self, self.isCaptureSetupCurrent(generation) else { return }
+
+            let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+            let renderedFrames = self.startupObservedFrameCount.withLock { $0 }
+            let microphoneReady = self.microphoneCaptureSession == nil
+                || self.capturedMicrophoneFrameCount.withLock { $0 } > 0
+            let systemAudioReady = self.currentAudioSource == .microphone
+                || self.capturedSystemAudioFrameCount.withLock { $0 } > systemAudioFramesBefore
+            let inputIsStable = self.currentAudioSource == .systemAudio
+                || self.isRecordingStartupInputConfigurationStable()
+
+            let action = RecordingStartupStabilityPolicy.action(
+                engineIsRunning: self.audioEngine.isRunning,
+                inputConfigurationIsStable: inputIsStable,
+                hasObservedAudioFrames: renderedFrames > 0 && microphoneReady && systemAudioReady,
+                minimumObservationReached: elapsed >= 0.6,
+                deadlineReached: elapsed >= self.maximumStartupStabilizationDuration
+            )
+
+            switch action {
+            case .finalize:
+                self.completeCaptureReconnection(reason: reason, attempt: attempt)
+            case .wait:
+                self.verifyCaptureReconnection(
+                    reason: reason,
+                    attempt: attempt,
+                    generation: generation,
+                    systemAudioFramesBefore: systemAudioFramesBefore,
+                    startedAt: startedAt
+                )
+            case .rebuild, .fail:
+                LogManager.shared.warning(
+                    "重建后的采集链路没有稳定出帧 | 第 \(attempt) 次尝试, 引擎运行: \(self.audioEngine.isRunning), 输入稳定: \(inputIsStable), 混音帧: \(renderedFrames), 麦克风就绪: \(microphoneReady), 系统声音就绪: \(systemAudioReady)")
+                self.tearDownCaptureForReconnection()
+                self.scheduleCaptureReconnection(reason: reason, attempt: attempt + 1)
+            }
+        }
+    }
+
+    private func completeCaptureReconnection(reason: RecordingInterruptionReason, attempt: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let gapDuration = now - (captureReconnectionStartedAt ?? now)
+        let recordedDuration = accumulatedDuration
+            + (currentSegmentStartTime.map { Date().timeIntervalSince($0) } ?? 0)
+        let sampleRate = recordingFormat.sampleRate
+
+        // 在门禁锁内排入静音、拨好帧计数并重新开放写入：
+        // tap 线程取时间戳也要过这把锁，所以新音频一定排在静音之后。
+        let silenceFrames = captureReconnectionGate.withLockUnchecked { reconnecting -> Int64 in
+            let writtenFrames = enqueuedEndFrame.withLock { $0 }
+            let frames = RecordingCaptureReconnectionPolicy.silenceFrameCount(
+                writtenFrames: writtenFrames,
+                gapDuration: gapDuration,
+                recordedDuration: recordedDuration,
+                sampleRate: sampleRate
+            )
+            enqueueSilenceToWriter(startFrame: writtenFrames, frameCount: frames)
+            let nextFrame = writtenFrames + frames
+            enqueuedEndFrame.withLock { $0 = nextFrame }
+            framesCounter.withLock { $0 = nextFrame }
+            setAcceptingAudioBuffers(true)
+            reconnecting = false
+            return frames
+        }
+
+        isReconnectingCapture = false
+        captureReconnectionStartedAt = nil
+        captureReconnectionReason = nil
+        isHandlingInterruption = false
+        engineConfigurationRecoveryAttempts = 0
+        captureRecordingInputDeviceSnapshot()
+        resetRecordingStartupStabilityState()
+        resetAudioCaptureProgress()
+
+        let silenceSeconds = Double(silenceFrames) / sampleRate
+        LogManager.shared.info(
+            "采集已恢复，录音在同一文件继续 | 原因: \(reason.localizedDescription), 中断时长: \(String(format: "%.1f", gapDuration))s, 补静音: \(String(format: "%.2f", silenceSeconds))s, 第 \(attempt) 次尝试")
+        notificationController.showRecordingReconnectedNotification(
+            reason: reason.localizedDescription,
+            silenceSeconds: silenceSeconds,
+            onStop: { [weak self] in
+                LogManager.shared.info("用户在录音恢复提示中选择停止录音")
+                self?.stopRecording()
+            }
+        )
+    }
+
+    /// 多次重连都失败：保存已经录到的内容，提示用户手动重新开始。
+    private func failCaptureReconnection(reason: RecordingInterruptionReason) {
+        LogManager.shared.error(
+            "采集重连多次失败，保存已录内容并等待用户手动重新开始 | 原因: \(reason.localizedDescription)")
+        captureReconnectionWorkItem?.cancel()
+        captureReconnectionWorkItem = nil
+        isReconnectingCapture = false
+        captureReconnectionGate.withLock { $0 = false }
+        captureReconnectionStartedAt = nil
+        captureReconnectionReason = nil
+        // 文件名里的时长按实际写入的内容计算，不含重连失败期间的空等。
+        recordingDuration =
+            Double(enqueuedEndFrame.withLock { $0 }) / recordingFormat.sampleRate
 
         saveInterruptedRecording { [weak self] in
             guard let self = self else { return }
             self.isHandlingInterruption = false
-            self.scheduleAutomaticRestart(after: reason, attempt: 1)
+            self.showRecordingInterruptionAlert(reason: reason)
         }
+    }
+
+    /// 用户停止、暂停或退出保存时调用，让进行中或挂起的采集重连失效。
+    func cancelCaptureReconnection() {
+        let wasReconnecting = isReconnectingCapture
+        captureReconnectionWorkItem?.cancel()
+        captureReconnectionWorkItem = nil
+        isReconnectingCapture = false
+        captureReconnectionGate.withLock { $0 = false }
+        captureReconnectionStartedAt = nil
+        captureReconnectionReason = nil
+        captureRebuildPendingOnResume = false
+        guard wasReconnecting else { return }
+        recordingStartupGeneration += 1
+        isHandlingInterruption = false
+        LogManager.shared.info("采集重连已取消 | 当前状态: \(recordingState)")
     }
 
     /// 中断保存完成后按策略延迟重启录音。设备路由刚变化时立即启动容易再次失败，
@@ -290,7 +566,7 @@ extension AudioRecorderManager {
         pendingAutomaticRestartWorkItem = nil
     }
 
-    /// 自动续录用尽次数后，显示需要用户点击的中断提示
+    /// 自动续录或采集重连用尽次数后，显示需要用户点击的中断提示
     /// - Parameter reason: 中断原因
     func showRecordingInterruptionAlert(reason: RecordingInterruptionReason) {
         // 非阻塞式通知，避免阻塞主线程，确保后续定时任务能正常触发

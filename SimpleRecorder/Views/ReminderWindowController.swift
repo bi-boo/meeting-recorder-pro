@@ -457,6 +457,37 @@ class ReminderWindowController: NSObject {
         }
     }
 
+    /// 采集侧中断后已在同一个文件里恢复录音的通知（非阻塞，可直接停止录音）
+    func showRecordingReconnectedNotification(
+        reason: String,
+        silenceSeconds: TimeInterval,
+        onStop: @escaping () -> Void
+    ) {
+        presentStatusNotificationOrQueue(logDescription: "录音恢复通知") { [weak self] in
+            guard let self = self else { return }
+            LogManager.shared.info("显示录音恢复通知（非阻塞）| 原因: \(reason)")
+            let seconds = max(1, Int(silenceSeconds.rounded()))
+            self.presentStatusWindow(
+                RecordingRestartedView(
+                    title: "录音已自动恢复",
+                    detail: "仍在同一个文件里继续，中间约 \(seconds) 秒没有声音。原因：\(reason)",
+                    reason: reason,
+                    onDismiss: { [weak self] in
+                        self?.dismissReminder()
+                        self?.showNextQueuedTimerReminder()
+                    },
+                    onStop: { [weak self] in
+                        self?.dismissReminder()
+                        self?.showNextQueuedTimerReminder()
+                        onStop()
+                    }
+                ),
+                height: 185,
+                autoDismissAfter: 120
+            )
+        }
+    }
+
     /// 录音未能开始的通知（非阻塞）
     func showRecordingStartFailedNotification(message: String) {
         presentStatusNotificationOrQueue(logDescription: "录音未能开始通知") { [weak self] in
@@ -770,6 +801,9 @@ struct RecordingInterruptedView: View {
 // MARK: - 自动续录通知视图（非阻塞）
 
 struct RecordingRestartedView: View {
+    var title = "录音已自动继续"
+    /// 不传时使用“另起一段”的默认说明。
+    var detail: String?
     let reason: String
     let onDismiss: () -> Void
     let onStop: () -> Void
@@ -780,14 +814,14 @@ struct RecordingRestartedView: View {
                 .font(.system(size: 24))
                 .foregroundColor(.orange)
 
-            Text("录音已自动继续")
+            Text(title)
                 .font(.system(size: 14, weight: .semibold))
 
-            Text("上一段已保存，已开始新一段。原因：\(reason)")
+            Text(detail ?? "上一段已保存，已开始新一段。原因：\(reason)")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
-                .lineLimit(2)
+                .lineLimit(detail == nil ? 2 : 3)
 
             HStack(spacing: 12) {
                 Button(action: onStop) {

@@ -10,7 +10,7 @@ What this script checks:
 Profiles keep ordinary smoke tests separate from targeted regression tests:
 - smoke: one short recording per selected mode
 - restart: two consecutive recordings per selected mode
-- input-switch: input-device interruption, then automatic restart of a new segment
+- input-switch: input-device interruption, then capture resumes in the same file
 - long-recording: one long recording per selected mode
 - full: restart coverage for selected modes plus input-device switching
 
@@ -1097,118 +1097,125 @@ def run_input_switch_case(
             )
             return [result]
 
-    # The app saves the interrupted segment and then starts a new one on its own.
-    # The interruption is confirmed from the log rather than the recording flag,
-    # because the flag can flip back to true before a 0.25 s poll observes it.
+    # An input-device change no longer closes the file: the app rebuilds capture and
+    # keeps writing to the same recording, filling the gap with silence. Both steps
+    # are confirmed from the log; the recording flag stays true the whole time.
     interrupted_line, _ = wait_for_log_line(
         log_path,
         switch_log_offset,
         contains=("录音中断 |",),
         timeout=args.switch_observe_seconds,
     )
-    path = wait_for_new_recording(recordings_dir, since_wall, args.stop_timeout)
-    if interrupted_line is not None:
-        result.note("Recording was interrupted after the input-device change, as expected.")
-    else:
+    resumed = CaseResult(
+        name=f"input_switch_same_file/{mode}/after {target}", status="passed", mode=mode
+    )
+    if interrupted_line is None:
         result.fail(
             "No recording interruption was logged within the input-device change observation window."
         )
-        stop_recording(args.bundle_id, args.hotkey_code, recordings_dir, since_wall, args.stop_timeout)
-
-    assert_audio_file(
-        result,
-        path,
-        [audible_segment],
-        min_duration=max(1.0, audible_segment.duration * 0.55),
-    )
-    if interrupted_line is None:
+        path = stop_recording(
+            args.bundle_id, args.hotkey_code, recordings_dir, since_wall, args.stop_timeout
+        )
+        assert_audio_file(
+            result,
+            path,
+            [audible_segment],
+            min_duration=max(1.0, audible_segment.duration * 0.55),
+        )
         return [result]
+    result.note("Capture interruption was logged after the input-device change, as expected.")
 
-    restart = CaseResult(
-        name=f"input_switch_autorestart/{mode}/after {target}", status="passed", mode=mode
-    )
-    print_step(restart.name)
-    restarted_line, _ = wait_for_log_line(
+    print_step(resumed.name)
+    resumed_line, _ = wait_for_log_line(
         log_path,
         switch_log_offset,
-        contains=("中断后已自动开始新一段录音",),
-        failures=("自动续录多次失败",),
+        contains=("采集已恢复，录音在同一文件继续",),
+        failures=("采集重连多次失败",),
         timeout=args.autorestart_timeout,
     )
-    if restarted_line is None:
-        restart.fail(
-            f"The app did not start a new segment on its own within {args.autorestart_timeout:.0f}s "
+    if resumed_line is None:
+        resumed.fail(
+            f"The app did not resume capture in the same file within {args.autorestart_timeout:.0f}s "
             "after the interruption."
         )
-        if recording_is_active(args.bundle_id):
-            stop_recording(
-                args.bundle_id,
-                args.hotkey_code,
-                recordings_dir,
-                time.time(),
-                args.stop_timeout,
-                assume_recording=True,
-            )
-        return [result, restart]
+        # After repeated reconnect failures the app saves what it has on its own.
+        path = stop_recording(
+            args.bundle_id, args.hotkey_code, recordings_dir, since_wall, args.stop_timeout
+        )
+        assert_audio_file(
+            result,
+            path,
+            [audible_segment],
+            min_duration=max(1.0, audible_segment.duration * 0.55),
+        )
+        return [result, resumed]
 
-    restart_since_wall = time.time()
-    restart_started_line, _ = wait_for_log_line(
-        log_path,
-        switch_log_offset,
-        contains=("录音已启动",),
-        failures=(),
-        timeout=2.0,
-    )
-    restart_start = time.monotonic() - startup_preroll_seconds(restart_started_line)
+    # The gap is filled with silence, so positions after the reconnect still follow
+    # the wall clock measured from the start of the recording.
     segments: list[Segment] = []
     time.sleep(args.settle_seconds)
     if mode in {"microphone", "both"}:
-        start = max(0.0, time.monotonic() - restart_start)
+        start = elapsed()
         if args.mic_prompt:
             countdown(
                 args.prompt_countdown,
-                "自动续录验证：请对着当前输入设备持续说几秒话。",
+                "切换后录音验证：请对着当前输入设备持续说几秒话。",
             )
         else:
-            print("自动续录验证：未启用人工提示，将依赖环境声音。", flush=True)
+            print("切换后录音验证：未启用人工提示，将依赖环境声音。", flush=True)
         time.sleep(args.mic_seconds)
         segments.append(
             Segment(
-                name="mic_after_autorestart",
+                name="mic_after_reconnect",
                 start=start,
-                duration=max(args.mic_seconds, time.monotonic() - restart_start - start),
+                duration=max(args.mic_seconds, elapsed() - start),
                 threshold_db=args.mic_threshold_db,
             )
         )
     if mode in {"system_audio", "both"}:
         time.sleep(args.phase_gap_seconds)
         print("系统声音测试阶段：播放测试音。", flush=True)
-        start = max(0.0, time.monotonic() - restart_start)
+        start = elapsed()
         play_tone(tone_path)
         segments.append(
             Segment(
-                name="system_after_autorestart",
+                name="system_after_reconnect",
                 start=start,
                 duration=args.tone_seconds,
                 threshold_db=args.system_threshold_db,
             )
         )
 
-    restart_path = stop_recording(
+    path = stop_recording(
         args.bundle_id,
         args.hotkey_code,
         recordings_dir,
-        restart_since_wall,
+        since_wall,
         args.stop_timeout,
         assume_recording=True,
     )
     assert_audio_file(
-        restart,
-        restart_path,
-        segments,
-        max(1.0, sum(segment.duration for segment in segments) * 0.55),
+        result,
+        path,
+        [audible_segment],
+        min_duration=max(1.0, audible_segment.duration * 0.55),
     )
-    return [result, restart]
+    # One file must hold both halves: everything up to the end of the last segment.
+    assert_audio_file(
+        resumed,
+        path,
+        segments,
+        max(1.0, max((segment.start + segment.duration for segment in segments), default=0.0) * 0.9),
+    )
+    extra_files = [
+        candidate for candidate in list_recording_files(recordings_dir, since_wall) if candidate != path
+    ]
+    if extra_files:
+        resumed.fail(
+            "The input-device change produced more than one recording file: "
+            + ", ".join(candidate.name for candidate in extra_files)
+        )
+    return [result, resumed]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1259,7 +1266,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--autorestart-timeout",
         type=float,
         default=45.0,
-        help="Seconds to wait for the app to start a new segment after an interruption.",
+        help="Seconds to wait for the app to resume capture in the same file after an interruption.",
     )
     parser.add_argument("--hotkey-code", type=int, default=23, help="macOS virtual key code for 5.")
     parser.add_argument("--start-attempts", type=int, default=2)
@@ -1469,7 +1476,7 @@ def main() -> int:
         for mode in input_modes:
             for source, target in input_pairs:
                 planned_cases.append(f"input_switch/{mode}/{source} -> {target}")
-                planned_cases.append(f"input_switch_restart/{mode}/after {target}")
+                planned_cases.append(f"input_switch_same_file/{mode}/after {target}")
 
     print("Planned cases:")
     for case in planned_cases:

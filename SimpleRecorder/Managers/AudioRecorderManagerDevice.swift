@@ -115,7 +115,7 @@ extension AudioRecorderManager {
             return
         }
 
-        // 录音和暂停都属于活跃会话；暂停期间切换设备同样必须保存当前文件。
+        // 录音和暂停都属于活跃会话；暂停期间切换设备同样要重建采集（等用户继续时进行）。
         guard recordingState == .recording || recordingState == .paused,
             currentAudioSource != .systemAudio
         else { return }
@@ -132,7 +132,7 @@ extension AudioRecorderManager {
             return
         }
 
-        LogManager.shared.warning("检测到音频设备变更，结束当前录音以避免静音续录")
+        LogManager.shared.warning("检测到音频设备变更，重建采集链路以避免静音续录")
         handleRecordingInterruption(reason: .deviceChanged)
     }
 
@@ -179,9 +179,16 @@ extension AudioRecorderManager {
             currentAudioSource != .systemAudio
         else { return }
 
+        // 重连期间引擎本来就在重建，配置通知由重连流程的出帧验证统一把关；
+        // 这里不能再对引擎做停止/启动。
+        guard !isReconnectingCapture, !captureRebuildPendingOnResume else {
+            LogManager.shared.debug("采集重连期间收到 AVAudioEngine 配置变化通知，交给重连流程验证")
+            return
+        }
+
         if recordingState == .paused {
             if hasRecordingInputConfigurationChanged() {
-                LogManager.shared.warning("暂停期间输入设备配置发生变化，保存当前录音")
+                LogManager.shared.warning("暂停期间输入设备配置发生变化，继续录音时重建采集")
                 handleRecordingInterruption(reason: .engineConfigurationChanged)
             } else {
                 LogManager.shared.info("暂停期间仅检测到非输入侧配置变化，恢复时重新验证采集")
@@ -204,6 +211,7 @@ extension AudioRecorderManager {
                 let observedEngine = observedEngine,
                 self.engineConfigurationEvaluationGeneration == evaluationGeneration,
                 self.recordingState == .recording,
+                !self.isReconnectingCapture,
                 self.audioEngine === observedEngine
             else { return }
 
@@ -232,7 +240,7 @@ extension AudioRecorderManager {
                 }
             }
 
-            LogManager.shared.warning("引擎配置变化后音频帧停止增长，保存当前录音")
+            LogManager.shared.warning("引擎配置变化后音频帧停止增长，重建采集链路")
             self.handleRecordingInterruption(reason: .engineConfigurationChanged)
         }
         engineConfigurationEvaluationWorkItem = workItem

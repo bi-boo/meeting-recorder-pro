@@ -117,6 +117,59 @@ final class RecordingLifecycleTests: XCTestCase {
         XCTAssertNil(RecordingAutomaticRestartPolicy.delay(forAttempt: 0))
     }
 
+    func testReconnectionSilenceCoversGapSinceInterruption() {
+        // 录了 10 秒后中断，3 秒后恢复：补 3 秒静音，文件时间轴与墙上时钟一致。
+        XCTAssertEqual(
+            RecordingCaptureReconnectionPolicy.silenceFrameCount(
+                writtenFrames: 480_000,
+                gapDuration: 3,
+                recordedDuration: 13,
+                sampleRate: 48_000
+            ),
+            144_000
+        )
+    }
+
+    func testReconnectionSilenceAlsoCoversStallBeforeDetection() {
+        // 断流在被发现前已经停了 8 秒：已写入 10 秒，墙上时钟走到 21 秒，
+        // 只按发现后的 3 秒补会少 8 秒，应补到墙上时钟位置。
+        XCTAssertEqual(
+            RecordingCaptureReconnectionPolicy.silenceFrameCount(
+                writtenFrames: 480_000,
+                gapDuration: 3,
+                recordedDuration: 21,
+                sampleRate: 48_000
+            ),
+            528_000
+        )
+    }
+
+    func testReconnectionSilenceNeverShrinksBelowObservedGap() {
+        // 音频时钟比墙上时钟快时，已写入帧数会略多于墙上时长；空档仍按实际经过的时间补。
+        XCTAssertEqual(
+            RecordingCaptureReconnectionPolicy.silenceFrameCount(
+                writtenFrames: 480_000,
+                gapDuration: 2,
+                recordedDuration: 11.5,
+                sampleRate: 48_000
+            ),
+            96_000
+        )
+    }
+
+    func testReconnectionSilenceHandlesDegenerateInput() {
+        XCTAssertEqual(
+            RecordingCaptureReconnectionPolicy.silenceFrameCount(
+                writtenFrames: 0, gapDuration: -1, recordedDuration: -5, sampleRate: 48_000),
+            0
+        )
+        XCTAssertEqual(
+            RecordingCaptureReconnectionPolicy.silenceFrameCount(
+                writtenFrames: 100, gapDuration: 2, recordedDuration: 10, sampleRate: 0),
+            0
+        )
+    }
+
     func testStandardCaptureDoesNotRequireIndependentInputCounter() {
         var monitor = RecordingCaptureProgressMonitor()
         monitor.reset(renderedFrames: 0, microphoneFrames: nil, now: 0)

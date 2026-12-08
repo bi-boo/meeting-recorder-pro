@@ -64,6 +64,7 @@ def main() -> None:
         "4.2 microphone-pause-resume",
         "4.5 microphone-second-pass",
         "4.6 microphone-explicit-device",
+        "7.5 interruption-same-file-microphone",
     ]
     if args.expect_mp3:
         expected.append("5.2 output-format-mp3")
@@ -72,7 +73,10 @@ def main() -> None:
     if args.expect_mixed_audio:
         expected.append("4.4 mixed-audio")
     if args.expect_system_audio:
-        expected.append("7.5 interruption-autorestart")
+        expected.append("7.5b interruption-same-file-system-audio")
+        expected.append("7.5c interruption-while-paused")
+    if args.expect_mixed_audio:
+        expected.append("7.5d interruption-same-file-mixed")
     if args.expect_timer:
         expected.append("6.2 timer-auto-start")
     expected.append("manual-remainder")
@@ -115,7 +119,13 @@ def main() -> None:
     non_recording_steps = {"3.x 5.x settings-round-trip", "manual-remainder"}
     # 系统声音场景播放测试音，要求可听；麦克风场景无人说话，只排除数字静音。
     # 与 QAAutomationRunner 的 QAAudioLevelRequirement 保持一致。
-    audible_steps = {"4.3 system-audio", "4.4 mixed-audio", "7.5 interruption-autorestart"}
+    audible_steps = {
+        "4.3 system-audio",
+        "4.4 mixed-audio",
+        "7.5b interruption-same-file-system-audio",
+        "7.5c interruption-while-paused",
+        "7.5d interruption-same-file-mixed",
+    }
     valid_statuses = {"passed", "failed", "skipped"}
     for step in normalized_steps:
         name = step["name"]

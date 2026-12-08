@@ -71,6 +71,18 @@ enum RecordingInterruptionReason {
             return "录音文件保存失败"
         }
     }
+
+    /// 采集侧的中断不影响已写入的文件，重建采集后可以在同一个文件里继续。
+    /// 磁盘不足和写入失败时文件本身已无法继续写入，只能保存后另起一个文件。
+    var canContinueInSameFile: Bool {
+        switch self {
+        case .deviceRemoved, .deviceChanged, .engineConfigurationChanged,
+            .audioCaptureStalled, .systemAudioCaptureStalled, .systemAudioStreamError:
+            return true
+        case .diskSpaceFull, .writerFailed:
+            return false
+        }
+    }
 }
 
 /// 内部辅助类：用于在 saveRecordingImmediately 的通知回调里持有 observer 引用
@@ -255,6 +267,20 @@ class AudioRecorderManager: NSObject, ObservableObject {
     let monitoredAudioPeak = OSAllocatedUnfairLock<Float>(initialState: 0)
     // 系统声音回调帧数：SCStream 回调线程写入，主线程 timer 读取。
     let capturedSystemAudioFrameCount = OSAllocatedUnfairLock<Int64>(initialState: 0)
+
+    // 采集侧中断后在同一个文件里重连采集（见 RecordingCaptureReconnectionPolicy）。
+    // 重连期间 recordingState 保持 .recording，文件写入器不关闭。
+    var isReconnectingCapture = false
+    // 暂停期间发生采集侧中断：保持暂停，等用户继续时再重建采集。
+    var captureRebuildPendingOnResume = false
+    var captureReconnectionReason: RecordingInterruptionReason?
+    var captureReconnectionStartedAt: TimeInterval?
+    var captureReconnectionWorkItem: DispatchWorkItem?
+    // tap 线程读取：为 true 时新链路的音频只计数、不写入，等空档静音排进队列后再放行。
+    let captureReconnectionGate = OSAllocatedUnfairLock<Bool>(initialState: false)
+    // 已排进写入队列的最后一帧之后的位置。补静音从这里接上，而不是从 framesCounter：
+    // 中断瞬间可能有一帧已取走时间戳却被写入门禁拒绝。
+    let enqueuedEndFrame = OSAllocatedUnfairLock<Int64>(initialState: 0)
 
     // 异常中断后的自动续录。代次用于让退出或用户手动操作使挂起的续录失效。
     var automaticRestartGeneration = 0
@@ -577,6 +603,8 @@ class AudioRecorderManager: NSObject, ObservableObject {
             LogManager.shared.warning("忽略停止请求 | 当前状态: \(recordingState)")
             return
         }
+        // 重连采集期间停止：放弃重连，已写入的内容照常保存。
+        cancelCaptureReconnection()
         recordingState = .stopping
         NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
         // 只阻止新的音频回调入队；已经进入 writingQueue 的 buffer 必须继续排空。
@@ -748,6 +776,15 @@ class AudioRecorderManager: NSObject, ObservableObject {
 
         LogManager.shared.info("暂停录音 | 已录制时长: \(String(format: "%.1f", recordingDuration))s")
 
+        // 重连采集期间暂停：放弃这次重连，等用户继续时再重新建立采集。
+        if isReconnectingCapture {
+            let reason = captureReconnectionReason
+            cancelCaptureReconnection()
+            tearDownCaptureForReconnection()
+            captureRebuildPendingOnResume = true
+            captureReconnectionReason = reason
+        }
+
         // 1. 暂停计时器
         recordingTimer?.invalidate()
         recordingTimer = nil
@@ -786,6 +823,19 @@ class AudioRecorderManager: NSObject, ObservableObject {
         }
 
         LogManager.shared.info("继续录音 | 已录制时长: \(String(format: "%.1f", recordingDuration))s")
+
+        // 暂停期间采集链路已因设备变化等原因拆除：恢复计时后在同一个文件里重建采集。
+        if captureRebuildPendingOnResume {
+            let reason = captureReconnectionReason ?? .deviceChanged
+            captureRebuildPendingOnResume = false
+            recordingState = .recording
+            currentSegmentStartTime = Date()
+            startRecordingTimer()
+            NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
+            isHandlingInterruption = true
+            beginCaptureReconnection(reason: reason, firstDelay: 0)
+            return
+        }
 
         // 1. 继续音频引擎（从 pause 状态恢复）
         do {
@@ -882,6 +932,7 @@ class AudioRecorderManager: NSObject, ObservableObject {
             completion?(); return
         }
 
+        cancelCaptureReconnection()
         recordingState = .stopping
         NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
         // 与正常停止一致：只关闭新入队，保留 writingQueue 中已经排队的尾部音频。

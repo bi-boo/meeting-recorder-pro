@@ -120,9 +120,7 @@ extension AudioRecorderManager {
     @available(macOS 13.0, *)
     @MainActor
     func startSystemAudioCapture(startupGeneration: Int) async throws {
-        guard recordingState == .starting,
-            recordingStartupGeneration == startupGeneration
-        else { throw CancellationError() }
+        guard isCaptureSetupCurrent(startupGeneration) else { throw CancellationError() }
 
         let captureGeneration = nextSystemAudioCaptureGeneration()
         let configuration = SCStreamConfiguration()
@@ -152,9 +150,7 @@ extension AudioRecorderManager {
             // macOS 14.2+ 支持 audio-only 权限
             let content = try await SCShareableContent.excludingDesktopWindows(
                 true, onScreenWindowsOnly: false)
-            guard recordingState == .starting,
-                recordingStartupGeneration == startupGeneration
-            else { throw CancellationError() }
+            guard isCaptureSetupCurrent(startupGeneration) else { throw CancellationError() }
 
             guard let display = content.displays.first else {
                 throw NSError(
@@ -191,9 +187,7 @@ extension AudioRecorderManager {
             // macOS 13.0-14.1 回退方案：需要使用 display filter
             let content = try await SCShareableContent.excludingDesktopWindows(
                 false, onScreenWindowsOnly: false)
-            guard recordingState == .starting,
-                recordingStartupGeneration == startupGeneration
-            else { throw CancellationError() }
+            guard isCaptureSetupCurrent(startupGeneration) else { throw CancellationError() }
 
             guard let display = content.displays.first else {
                 throw NSError(
@@ -216,9 +210,7 @@ extension AudioRecorderManager {
             output, type: .audio, sampleHandlerQueue: systemAudioSampleQueue)
         try await stream.startCapture()
 
-        guard recordingState == .starting,
-            recordingStartupGeneration == startupGeneration
-        else {
+        guard isCaptureSetupCurrent(startupGeneration) else {
             try? await stream.stopCapture()
             throw CancellationError()
         }

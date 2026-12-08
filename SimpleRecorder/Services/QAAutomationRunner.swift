@@ -126,10 +126,44 @@ final class QAAutomationRunner {
                     )
                 }
 
+                let interruptionDuration = max(2.0, scenario.recordDuration / 2)
+                report.steps.append(
+                    await runInterruptionSameFileStep(
+                        name: "7.5 interruption-same-file-microphone",
+                        source: .microphone,
+                        reason: .deviceChanged,
+                        duration: interruptionDuration,
+                        whilePaused: false
+                    )
+                )
                 if scenario.includeSystemAudio {
                     report.steps.append(
-                        await runInterruptionAutoRestartStep(
-                            duration: max(2.0, scenario.recordDuration / 2)
+                        await runInterruptionSameFileStep(
+                            name: "7.5b interruption-same-file-system-audio",
+                            source: .systemAudio,
+                            reason: .systemAudioCaptureStalled,
+                            duration: interruptionDuration,
+                            whilePaused: false
+                        )
+                    )
+                    report.steps.append(
+                        await runInterruptionSameFileStep(
+                            name: "7.5c interruption-while-paused",
+                            source: .systemAudio,
+                            reason: .systemAudioCaptureStalled,
+                            duration: interruptionDuration,
+                            whilePaused: true
+                        )
+                    )
+                }
+                if scenario.includeMixedAudio {
+                    report.steps.append(
+                        await runInterruptionSameFileStep(
+                            name: "7.5d interruption-same-file-mixed",
+                            source: .both,
+                            reason: .deviceChanged,
+                            duration: interruptionDuration,
+                            whilePaused: false
                         )
                     )
                 }
@@ -512,19 +546,30 @@ final class QAAutomationRunner {
         )
     }
 
-    /// 用系统声音模式验证异常中断后的自动续录：中断由代码触发，录音链路、保存和重启都是真实路径。
-    /// 选系统声音是因为测试音能保证两段文件都有可验证的声音，不依赖本机麦克风环境。
+    /// 验证采集侧中断后在同一个文件里继续：中断由代码触发，
+    /// 拆链路、重建采集、补静音和保存都是真实路径。
+    /// 含系统声音的模式用测试音保证中断前后都有可验证的声音；仅麦克风模式无人说话，
+    /// 只验证文件数、时长和非数字静音。
+    /// - Parameter whilePaused: 为 true 时先暂停再触发中断，验证暂停期间不自动恢复、
+    ///   继续时才重建采集。
     @MainActor
-    private func runInterruptionAutoRestartStep(duration: TimeInterval) async -> QAStepResult {
-        let name = "7.5 interruption-autorestart"
+    private func runInterruptionSameFileStep(
+        name: String,
+        source: AudioSource,
+        reason: RecordingInterruptionReason,
+        duration: TimeInterval,
+        whilePaused: Bool
+    ) async -> QAStepResult {
         let startedAt = Date()
-        if let skipped = await systemAudioPrerequisiteSkip(name: name, startedAt: startedAt) {
+        if source != .microphone,
+            let skipped = await systemAudioPrerequisiteSkip(name: name, startedAt: startedAt)
+        {
             return skipped
         }
 
         let before = audioFiles()
         let recorder = AudioRecorderManager.shared
-        AppSettings.shared.audioSource = .systemAudio
+        AppSettings.shared.audioSource = source
         AppSettings.shared.outputFormat = .m4a
         AppSettings.shared.openFolderAfterRecording = false
 
@@ -537,54 +582,88 @@ final class QAAutomationRunner {
                 name: name, startedAt: startedAt, message: "录音未在超时时间内进入 recording 状态")
         }
 
-        playSystemAudioPrompt(name)
+        if source != .microphone { playSystemAudioPrompt(name) }
         await sleep(seconds: duration)
 
-        let interruptedAt = Date()
-        recorder.handleRecordingInterruption(reason: .systemAudioCaptureStalled)
+        let pauseDuration: TimeInterval = 2.0
+        if whilePaused {
+            recorder.pauseRecording()
+            guard await waitForState(.paused, timeout: 4.0) else {
+                await stopCurrentRecording()
+                return failedStep(name: name, startedAt: startedAt, message: "暂停后未进入 paused 状态")
+            }
+        }
 
-        guard await waitForState(.idle, timeout: 15.0) else {
+        let interruptedAt = Date()
+        recorder.handleRecordingInterruption(reason: reason)
+
+        if whilePaused {
+            await sleep(seconds: pauseDuration)
+            guard recorder.recordingState == .paused, !recorder.isReconnectingCapture else {
+                await stopCurrentRecording()
+                return failedStep(
+                    name: name, startedAt: startedAt,
+                    message: "暂停期间发生中断后没有保持暂停（状态 \(recorder.recordingState)）")
+            }
+            recorder.resumeRecording()
+        }
+
+        guard recorder.recordingState == .recording, recorder.isReconnectingCapture else {
             await stopCurrentRecording()
             return failedStep(
-                name: name, startedAt: startedAt, message: "中断后录音未在超时时间内保存并回到 idle")
+                name: name, startedAt: startedAt,
+                message: "中断后没有进入同一文件内的采集重连（状态 \(recorder.recordingState)）")
         }
-        let restartDeadline = RecordingAutomaticRestartPolicy.delays.reduce(0, +) + 20.0
-        guard await waitForState(.recording, timeout: restartDeadline) else {
+
+        let reconnectDeadline = RecordingAutomaticRestartPolicy.delays.reduce(0, +) + 20.0
+        let reconnectWaitStartedAt = Date()
+        while recorder.isReconnectingCapture,
+            Date().timeIntervalSince(reconnectWaitStartedAt) < reconnectDeadline
+        {
+            await sleep(seconds: 0.1)
+        }
+        guard !recorder.isReconnectingCapture, recorder.recordingState == .recording else {
             await stopCurrentRecording()
             return failedStep(
                 name: name,
                 startedAt: startedAt,
-                message: "中断保存后应用没有自动开始新一段录音",
-                details: ["restartDeadlineSeconds": String(format: "%.0f", restartDeadline)]
+                message: "中断后采集没有在同一文件内恢复（状态 \(recorder.recordingState)）",
+                details: ["reconnectDeadlineSeconds": String(format: "%.0f", reconnectDeadline)]
             )
         }
-        let restartSeconds = Date().timeIntervalSince(interruptedAt)
+        let reconnectSeconds = Date().timeIntervalSince(interruptedAt)
+            - (whilePaused ? pauseDuration : 0)
 
-        playSystemAudioPrompt(name)
+        if source != .microphone { playSystemAudioPrompt(name) }
         await sleep(seconds: duration)
         await stopCurrentRecording()
 
+        // 一个文件里应包含：中断前的声音、空档静音、恢复后的声音。
+        // 暂停期间的中断不补暂停时长，空档只有重建采集所需的时间。
         let recordings = newRecordings(since: before)
-        let minimumBytes = minimumRecordingBytes(for: .systemAudio)
+        let minimumBytes = minimumRecordingBytes(for: source)
+        let expectedDuration = duration * 2 + (whilePaused ? 0 : reconnectSeconds)
         let validCount = recordings.filter {
             $0.isValid(
                 minimumBytes: minimumBytes,
-                minimumDuration: minimumRecordingDuration(expected: duration)
+                minimumDuration: minimumRecordingDuration(expected: expectedDuration),
+                level: audioLevelRequirement(for: source)
             )
         }.count
-        let passed = recordings.count == 2 && validCount == 2
+        let passed = recordings.count == 1 && validCount == 1
         return QAStepResult(
             name: name,
             status: passed ? .passed : .failed,
             startedAt: startedAt,
             finishedAt: Date(),
             message: passed
-                ? "中断后已保存第一段并自动开始新一段，两段文件均有效"
-                : "中断自动续录未生成两段有效文件（文件数 \(recordings.count)，有效 \(validCount)）",
-            details: currentRecorderDetails(source: .systemAudio).merging(
+                ? "中断后在同一个文件里恢复录音，文件有效且时长覆盖中断前后两部分"
+                : "中断后未得到一个完整有效的文件（文件数 \(recordings.count)，有效 \(validCount)）",
+            details: currentRecorderDetails(source: source).merging(
                 [
                     "minimumFileBytes": "\(minimumBytes)",
-                    "restartSeconds": String(format: "%.1f", restartSeconds),
+                    "reconnectSeconds": String(format: "%.1f", reconnectSeconds),
+                    "expectedDurationSeconds": String(format: "%.1f", expectedDuration),
                 ],
                 uniquingKeysWith: { _, new in new }
             ),

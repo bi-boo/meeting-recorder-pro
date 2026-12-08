@@ -103,6 +103,7 @@ extension AudioRecorderManager {
 
             isWriterStarted = false
             framesCounter.withLock { $0 = 0 }
+            enqueuedEndFrame.withLock { $0 = 0 }
 
             // 在配置新录音前确保引擎处于干净状态
             prepareAudioEngineForNewRecording()
@@ -195,6 +196,7 @@ extension AudioRecorderManager {
 
             isWriterStarted = false
             framesCounter.withLock { $0 = 0 }
+            enqueuedEndFrame.withLock { $0 = 0 }
 
             // 在配置新录音前确保引擎处于干净状态
             prepareAudioEngineForNewRecording()
@@ -540,8 +542,26 @@ extension AudioRecorderManager {
         hasPrintedSystemAudioFormat = false
         lastStatsLogTime = Date().timeIntervalSince1970
 
-        // 【录音中断检测】保存当前实际使用的设备信息。
-        // 当用户选择“系统默认”时，也记录解析后的真实设备，避免日志和重启逻辑误判。
+        captureRecordingInputDeviceSnapshot()
+        resetRecordingStartupStabilityState()
+        resetAudioCaptureProgress()
+
+        startRecordingTimer()
+
+        // 录音时始终禁止系统睡眠
+        setupSleepPrevention()
+        NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
+
+        let deviceSelection =
+            AppSettings.shared.selectedDeviceID == "default" ? "系统默认" : "用户已选择"
+        LogManager.shared.info(
+            "录音已启动 | 会话ID: \(sessionID), 音源: \(currentAudioSource.displayName), 输入设备: \(deviceSelection), 格式: \(fileURL.pathExtension.uppercased()), 补写启动期音频: \(String(format: "%.2f", prerollDuration))s"
+        )
+    }
+
+    /// 【录音中断检测】保存当前实际使用的设备信息，启动完成和中断后重连成功时都要更新。
+    /// 当用户选择“系统默认”时，也记录解析后的真实设备，避免日志和中断判断误判。
+    func captureRecordingInputDeviceSnapshot() {
         recordingDeviceID = activeInputDeviceID ?? AppSettings.shared.selectedDeviceID
         recordingDeviceName =
             activeInputDeviceName
@@ -560,20 +580,6 @@ extension AudioRecorderManager {
             recordingInputSampleRate = nil
             recordingInputChannelCount = nil
         }
-        resetRecordingStartupStabilityState()
-        resetAudioCaptureProgress()
-
-        startRecordingTimer()
-
-        // 录音时始终禁止系统睡眠
-        setupSleepPrevention()
-        NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
-
-        let deviceSelection =
-            AppSettings.shared.selectedDeviceID == "default" ? "系统默认" : "用户已选择"
-        LogManager.shared.info(
-            "录音已启动 | 会话ID: \(sessionID), 音源: \(currentAudioSource.displayName), 输入设备: \(deviceSelection), 格式: \(fileURL.pathExtension.uppercased()), 补写启动期音频: \(String(format: "%.2f", prerollDuration))s"
-        )
     }
 
     /// 开始和暂停恢复共用计时、磁盘检查及采集监测，避免两条路径行为分叉。
@@ -672,7 +678,7 @@ extension AudioRecorderManager {
     /// 混合模式只看麦克风这一路：没有人播放声音时系统声音本来就是静音。
     /// 其余模式看写入文件的混音输出。
     func checkRecordingSilence() {
-        guard recordingState == .recording else { return }
+        guard recordingState == .recording, !isReconnectingCapture else { return }
         let peak = monitoredAudioPeak.withLock { value -> Float in
             let current = value
             value = 0
@@ -698,7 +704,8 @@ extension AudioRecorderManager {
 
     /// 独立输入或系统声音断流时 SourceNode 仍输出静音，必须分别检查各路输入帧，不能只看混音帧。
     func checkAudioCaptureProgress() -> Bool {
-        guard recordingState == .recording else { return false }
+        // 重连期间采集链路本来就是断开的，由重连流程自己判断成败。
+        guard recordingState == .recording, !isReconnectingCapture else { return false }
         guard let source = captureProgressMonitor.stalledSource(
             renderedFrames: framesCounter.withLock { $0 },
             microphoneFrames: microphoneCaptureSession == nil
@@ -1142,11 +1149,23 @@ extension AudioRecorderManager {
                 guard self.isRecording else { return }
             }
 
-            // 原子地读取当前帧计数并递增，确保 PTS 绝对准确且无数据竞争
-            let pts = self.framesCounter.withLock { frames -> CMTime in
-                let current = frames
-                frames += Int64(buffer.frameLength)
-                return CMTime(value: current, timescale: Int32(format.sampleRate))
+            // 原子地读取当前帧计数并递增，确保 PTS 绝对准确且无数据竞争。
+            // 中断后重连期间门禁关闭：新链路的音频只计数，用来确认采集已恢复；
+            // 重连完成时在同一把锁内排入空档静音并拨好帧计数，之后的音频才接着写。
+            let reconnectingPTS = self.captureReconnectionGate.withLockUnchecked {
+                reconnecting -> CMTime? in
+                guard !reconnecting else { return nil }
+                return self.framesCounter.withLock { frames -> CMTime in
+                    let current = frames
+                    frames += Int64(buffer.frameLength)
+                    return CMTime(value: current, timescale: Int32(format.sampleRate))
+                }
+            }
+            guard let pts = reconnectingPTS else {
+                self.startupObservedFrameCount.withLock {
+                    $0 += Int64(buffer.frameLength)
+                }
+                return
             }
 
             if buffer.frameLength > 0 {
