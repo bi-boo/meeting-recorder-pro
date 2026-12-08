@@ -87,9 +87,9 @@ extension AudioRecorderManager {
     func showMicrophonePermissionAlert() {
         DispatchQueue.main.async {
             let alert = NSAlert()
-            alert.messageText = "麦克风访问受限"
+            alert.messageText = "没有麦克风权限"
             alert.informativeText =
-                "检测到由于重新构建或签名变更，系统可能未能正确识别本应用的权限。\n\n解决办法：\n1. 请在“系统设置 - 隐私与安全性 - 麦克风”中，手动将“会议录音 Pro”的开关先关闭再重新开启。\n2. 若列表中没有本应用，请在终端执行 'tccutil reset Microphone com.meetingrecorderpro.app' 后重新运行。"
+                "会议录音 Pro 没有麦克风权限，无法开始录音。\n\n请在“系统设置 - 隐私与安全性 - 麦克风”中打开“会议录音 Pro”的开关，然后重新开始录音。\n\n如果开关已经打开仍然出现这个提示，请把开关关闭后再重新打开。"
             alert.alertStyle = .warning
             alert.addButton(withTitle: "打开设置")
             alert.addButton(withTitle: "我知道了")

@@ -319,6 +319,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let openRecordingsItem = NSMenuItem(
+            title: "打开录音文件夹", action: #selector(openRecordingsFolder), keyEquivalent: "")
+        openRecordingsItem.target = self
+        menu.addItem(openRecordingsItem)
+
         // 打开主窗口（仅包含设置）
         let settingsItem = NSMenuItem(
             title: "设置...", action: #selector(showMainWindow), keyEquivalent: "")
@@ -343,6 +348,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    @objc private func openRecordingsFolder() {
+        NSWorkspace.shared.open(AppSettings.shared.recordingsPath)
     }
 
     @objc private func selectAudioSource(_ sender: NSMenuItem) {

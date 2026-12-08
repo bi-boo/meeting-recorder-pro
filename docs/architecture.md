@@ -118,7 +118,7 @@
 
 - **5 级日志**：debug / info / warning / error / critical
 - **文件路径**：`~/Library/Application Support/com.meetingrecorderpro.app/Logs/MeetingRecorderPro_YYYY-MM-DD.log`
-- **7 天轮转**：启动时自动清理过期日志
+- **7 天轮转**：启动时和日志文件跨天切换时清理过期日志
 - **崩溃安全**：使用 `FileHandle.synchronize()` 确保写入
 
 ---

@@ -267,6 +267,10 @@ class LogManager {
                 closeFileHandle(fileHandle, operation: "日期切换关闭日志文件")
             }
             fileHandle = nil
+            // 应用长期不退出时启动清理不会再触发，跨天时补一次，保留期才生效。
+            if !currentFileDate.isEmpty {
+                cleanupOldLogs()
+            }
             currentFileDate = today
         }
 
