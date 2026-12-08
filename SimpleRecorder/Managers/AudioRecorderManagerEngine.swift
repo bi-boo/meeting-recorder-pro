@@ -291,6 +291,7 @@ extension AudioRecorderManager {
         startupConfigurationChanged = false
         startupObservedFrameCount.withLock { $0 = 0 }
         capturedMicrophoneFrameCount.withLock { $0 = 0 }
+        startupPreroll.withLockUnchecked { $0.begin() }
     }
 
     func resetRecordingStartupStabilityState() {
@@ -300,6 +301,25 @@ extension AudioRecorderManager {
         startupConfiguredInputChannelCount = nil
         startupObservedFrameCount.withLock { $0 = 0 }
         capturedMicrophoneFrameCount.withLock { $0 = 0 }
+        startupPreroll.withLockUnchecked { $0.discard() }
+    }
+
+    /// 把门禁期间暂存的音频排进写入队列，并让帧计数从暂存末尾继续。
+    /// 整个过程持有暂存锁：tap 线程在 `.starting` 状态下必须先过这把锁，
+    /// 所以它的下一帧要么已在暂存里，要么排在补写内容之后，时间戳不会乱序。
+    func flushStartupPrerollToWriter() -> Int64 {
+        startupPreroll.withLockUnchecked { preroll in
+            var frames: Int64 = 0
+            let timescale = Int32(recordingFormat.sampleRate)
+            for entry in preroll.finish() {
+                incrementTotalFrameCount()
+                processAudioBufferWithPTS(
+                    entry.buffer, pts: CMTime(value: frames, timescale: timescale))
+                frames += entry.frameCount
+            }
+            framesCounter.withLock { $0 = frames }
+            return frames
+        }
     }
 
     func isRecordingStartupInputConfigurationStable() -> Bool {
@@ -487,25 +507,33 @@ extension AudioRecorderManager {
         // 开始新的录音会话
         let sessionID = LogManager.shared.startRecordingSession()
 
+        // 门禁期间的音频已暂存，先补写进文件，再切到 .recording 接收实时音频。
+        // 顺序不能调换：切状态后 tap 不再经过暂存锁，会与补写内容抢时间戳。
+        resetFrameDropStats()
+        setAcceptingAudioBuffers(true)
+        let prerollFrames = flushStartupPrerollToWriter()
+        let prerollDuration = Double(prerollFrames) / recordingFormat.sampleRate
+
+        // 录音时长和文件名里的开始时间都从补写内容的第一帧算起，与文件实际长度一致。
         accumulatedDuration = 0
-        actualStartTime = Date()
+        actualStartTime = Date().addingTimeInterval(-prerollDuration)
         currentSegmentStartTime = actualStartTime
         saveRecordingState(file: fileURL.path)
 
         recordingState = .recording
-        setAcceptingAudioBuffers(true)
-        recordingDuration = 0
-        framesCounter.withLock { $0 = 0 }
+        recordingDuration = prerollDuration
         microphoneUnderrunFrameCount.withLock { $0 = 0 }
-        systemAudioBufferHeadIndex = 0
-        systemAudioBufferReadOffset = 0
-        // 初始缓冲状态：仅在混合模式下默认开启以平滑时钟，仅系统音频模式下将由 setup 逻辑显式关闭
-        isSystemAudioBuffering = (currentAudioSource == .both)
+        // 系统声音队列在门禁期间已被混音器连续消费，读指针保持原位。
+        // 拨回队首会把已经补写进文件的系统声音再播一遍。
+        if currentAudioSource == .systemAudio {
+            systemAudioQueueLock.lock()
+            isSystemAudioBuffering = false
+            systemAudioQueueLock.unlock()
+        }
         lastWarningTime = 0
         lastDiskCheckTime = Date().timeIntervalSince1970
         isHandlingInterruption = false
         engineConfigurationRecoveryAttempts = 0
-        resetFrameDropStats()
 
         hasPrintedFirstSample = false
         hasPrintedSystemAudioFormat = false
@@ -543,7 +571,7 @@ extension AudioRecorderManager {
         let deviceSelection =
             AppSettings.shared.selectedDeviceID == "default" ? "系统默认" : "用户已选择"
         LogManager.shared.info(
-            "录音已启动 | 会话ID: \(sessionID), 音源: \(currentAudioSource.displayName), 输入设备: \(deviceSelection), 格式: \(fileURL.pathExtension.uppercased())"
+            "录音已启动 | 会话ID: \(sessionID), 音源: \(currentAudioSource.displayName), 输入设备: \(deviceSelection), 格式: \(fileURL.pathExtension.uppercased()), 补写启动期音频: \(String(format: "%.2f", prerollDuration))s"
         )
     }
 
@@ -1044,15 +1072,21 @@ extension AudioRecorderManager {
             guard let self = self else { return }
 
             if self.isStarting {
-                if buffer.frameLength > 0 {
-                    self.startupObservedFrameCount.withLock {
-                        $0 += Int64(buffer.frameLength)
-                    }
+                guard buffer.frameLength > 0 else { return }
+                self.startupObservedFrameCount.withLock {
+                    $0 += Int64(buffer.frameLength)
                 }
-                return
+                // 门禁期间先暂存，通过后补写到文件开头。
+                guard let copy = buffer.deepCopy() else { return }
+                let stored = self.startupPreroll.withLockUnchecked {
+                    $0.append(copy, frameCount: Int64(copy.frameLength))
+                }
+                if stored { return }
+                // 暂存刚被冲刷而状态尚未切换：这一帧紧跟补写内容按正式录音写入。
+                // 启动已取消时写入门禁是关闭的，这一帧会被拒绝。
+            } else {
+                guard self.isRecording else { return }
             }
-
-            guard self.isRecording else { return }
 
             // 原子地读取当前帧计数并递增，确保 PTS 绝对准确且无数据竞争
             let pts = self.framesCounter.withLock { frames -> CMTime in

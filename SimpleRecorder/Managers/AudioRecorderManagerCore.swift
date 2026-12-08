@@ -131,6 +131,9 @@ class AudioRecorderManager: NSObject, ObservableObject {
     var startupConfiguredInputSampleRate: Double?
     var startupConfiguredInputChannelCount: AVAudioChannelCount?
     let startupObservedFrameCount = OSAllocatedUnfairLock<Int64>(initialState: 0)
+    // 上限 10 秒远大于门禁窗口，只用于防止异常情况下内存无界增长。
+    let startupPreroll = OSAllocatedUnfairLock(
+        uncheckedState: RecordingStartupPreroll<AVAudioPCMBuffer>(maximumFrameCount: 480_000))
     let startupStabilizationDelay: TimeInterval = 0.6
     let minimumStartupStabilizationDuration: TimeInterval = 1.5
     let maximumStartupStabilizationDuration: TimeInterval = 3.0

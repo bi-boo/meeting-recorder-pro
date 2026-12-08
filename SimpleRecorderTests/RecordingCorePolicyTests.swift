@@ -316,4 +316,52 @@ final class RecordingCorePolicyTests: XCTestCase {
             )
         )
     }
+
+    func testStartupPrerollKeepsBuffersInOrderUntilFinished() {
+        var preroll = RecordingStartupPreroll<String>(maximumFrameCount: 1_000)
+        XCTAssertFalse(preroll.append("early", frameCount: 100), "未开始暂存时不能接收")
+
+        preroll.begin()
+        XCTAssertTrue(preroll.append("a", frameCount: 100))
+        XCTAssertTrue(preroll.append("b", frameCount: 200))
+        XCTAssertEqual(preroll.frameCount, 300)
+
+        let drained = preroll.finish()
+        XCTAssertEqual(drained.map(\.buffer), ["a", "b"])
+        XCTAssertEqual(drained.map(\.frameCount), [100, 200])
+        XCTAssertFalse(preroll.isCapturing)
+        XCTAssertFalse(preroll.append("late", frameCount: 100), "冲刷后的帧必须走正式写入")
+        XCTAssertTrue(preroll.finish().isEmpty)
+    }
+
+    func testStartupPrerollRestartsEmptyWhenCaptureIsRebuilt() {
+        var preroll = RecordingStartupPreroll<String>(maximumFrameCount: 1_000)
+        preroll.begin()
+        XCTAssertTrue(preroll.append("unstable", frameCount: 100))
+
+        // 启动期重建采集链路会再次 begin，旧链路的音频不进入文件。
+        preroll.begin()
+        XCTAssertTrue(preroll.append("stable", frameCount: 50))
+        XCTAssertEqual(preroll.finish().map(\.buffer), ["stable"])
+    }
+
+    func testStartupPrerollDiscardDropsEverything() {
+        var preroll = RecordingStartupPreroll<String>(maximumFrameCount: 1_000)
+        preroll.begin()
+        XCTAssertTrue(preroll.append("a", frameCount: 100))
+        preroll.discard()
+        XCTAssertEqual(preroll.frameCount, 0)
+        XCTAssertFalse(preroll.append("b", frameCount: 100))
+        XCTAssertTrue(preroll.finish().isEmpty)
+    }
+
+    func testStartupPrerollDropsOldestBeyondLimit() {
+        var preroll = RecordingStartupPreroll<String>(maximumFrameCount: 250)
+        preroll.begin()
+        for name in ["a", "b", "c", "d"] {
+            XCTAssertTrue(preroll.append(name, frameCount: 100))
+        }
+        XCTAssertEqual(preroll.frameCount, 200)
+        XCTAssertEqual(preroll.finish().map(\.buffer), ["c", "d"])
+    }
 }

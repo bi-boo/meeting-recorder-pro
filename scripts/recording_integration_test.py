@@ -573,6 +573,17 @@ def wait_for_new_recording(recordings_dir: Path, since: float, timeout: float) -
     return files[0] if files else None
 
 
+def startup_preroll_seconds(started_line: str | None) -> float:
+    """应用会把启动门禁期间的音频补写到文件开头，并在“录音已启动”日志中给出时长。
+
+    文件内的时间轴比日志出现的时刻早这么多秒，分段定位要按它前移起点。
+    """
+    if not started_line:
+        return 0.0
+    match = re.search(r"补写启动期音频: ([0-9.]+)s", started_line)
+    return float(match.group(1)) if match else 0.0
+
+
 def start_recording(
     domain: str,
     hotkey_code: int,
@@ -598,7 +609,7 @@ def start_recording(
             last_error = "Recording hotkey was not observed by the app."
             continue
         if "录音已启动" in line:
-            return wall_start, time.monotonic()
+            return wall_start, time.monotonic() - startup_preroll_seconds(line)
 
         line, _ = wait_for_log_line(
             log_path,
@@ -608,7 +619,7 @@ def start_recording(
             timeout=timeout,
         )
         if line is not None:
-            return wall_start, time.monotonic()
+            return wall_start, time.monotonic() - startup_preroll_seconds(line)
         last_error = "The app received the start request but did not finish starting."
         break
     raise RuntimeError(last_error)
@@ -1141,7 +1152,14 @@ def run_input_switch_case(
         return [result, restart]
 
     restart_since_wall = time.time()
-    restart_start = time.monotonic()
+    restart_started_line, _ = wait_for_log_line(
+        log_path,
+        switch_log_offset,
+        contains=("录音已启动",),
+        failures=(),
+        timeout=2.0,
+    )
+    restart_start = time.monotonic() - startup_preroll_seconds(restart_started_line)
     segments: list[Segment] = []
     time.sleep(args.settle_seconds)
     if mode in {"microphone", "both"}:
