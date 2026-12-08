@@ -513,7 +513,7 @@ enum SystemAudioPermissionGuide {
             let alert = NSAlert()
             alert.messageText = "需要「系统音频录制」权限"
             alert.informativeText =
-                "录制电脑里播放的声音需要这项权限，应用只录声音，不录屏幕画面。\n\n点「继续」后系统会弹出授权框，请点「允许」。如果点了「不允许」，之后需要到系统设置里手动添加应用才能恢复。"
+                "用于录下电脑播放的声音，不录屏幕。\n\n请在接下来的系统弹窗里点「允许」。"
             alert.alertStyle = .informational
             alert.addButton(withTitle: "继续")
             alert.addButton(withTitle: "取消")
