@@ -250,6 +250,9 @@ class AudioRecorderManager: NSObject, ObservableObject {
     var lastStatsLogTime: TimeInterval = 0  // 上次统计日志时间
     var isHandlingInterruption = false  // 防止中断处理重入
     var captureProgressMonitor = RecordingCaptureProgressMonitor()
+    var silenceMonitor = RecordingSilenceMonitor()
+    // 被监测音频自上次检查以来的采样峰值：音频线程写入，主线程 timer 读取并清零。
+    let monitoredAudioPeak = OSAllocatedUnfairLock<Float>(initialState: 0)
     // 系统声音回调帧数：SCStream 回调线程写入，主线程 timer 读取。
     let capturedSystemAudioFrameCount = OSAllocatedUnfairLock<Int64>(initialState: 0)
 

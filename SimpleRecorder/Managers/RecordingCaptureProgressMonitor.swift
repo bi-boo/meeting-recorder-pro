@@ -65,3 +65,38 @@ struct RecordingCaptureProgressMonitor {
         return renderStalled ? .renderedAudio : nil
     }
 }
+
+/// 判断被监测的音频是否持续无声。断流监测只看帧数，静音帧照常增长；
+/// 这里看电平，用来发现麦克风被静音、选错设备这类“在录但没声音”的情况。
+struct RecordingSilenceMonitor {
+    enum Event: Equatable {
+        case none
+        case silenceDetected
+        case soundResumed
+    }
+
+    /// -80 dBFS。安静房间的麦克风底噪远高于此值，只有接近数字静音才算无声。
+    static let silencePeakThreshold: Float = 0.0001
+    static let warningDelay: TimeInterval = 60
+
+    private var lastSoundAt: TimeInterval = 0
+    private var hasWarned = false
+
+    mutating func reset(now: TimeInterval) {
+        lastSoundAt = now
+        hasWarned = false
+    }
+
+    /// `peak` 是自上次调用以来的采样峰值。每段连续静音只报告一次，声音恢复后重新计时。
+    mutating func evaluate(peak: Float, now: TimeInterval) -> Event {
+        if peak >= Self.silencePeakThreshold {
+            lastSoundAt = now
+            guard hasWarned else { return .none }
+            hasWarned = false
+            return .soundResumed
+        }
+        guard !hasWarned, now - lastSoundAt >= Self.warningDelay else { return .none }
+        hasWarned = true
+        return .silenceDetected
+    }
+}

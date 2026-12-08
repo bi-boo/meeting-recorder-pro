@@ -364,4 +364,45 @@ final class RecordingCorePolicyTests: XCTestCase {
         XCTAssertEqual(preroll.frameCount, 200)
         XCTAssertEqual(preroll.finish().map(\.buffer), ["c", "d"])
     }
+
+    func testSilenceMonitorWarnsOnceAfterContinuousSilence() {
+        var monitor = RecordingSilenceMonitor()
+        monitor.reset(now: 100)
+        let delay = RecordingSilenceMonitor.warningDelay
+
+        XCTAssertEqual(monitor.evaluate(peak: 0, now: 100 + delay - 1), .none)
+        XCTAssertEqual(monitor.evaluate(peak: 0, now: 100 + delay), .silenceDetected)
+        XCTAssertEqual(monitor.evaluate(peak: 0, now: 100 + delay * 3), .none, "同一段静音只提示一次")
+    }
+
+    func testSilenceMonitorTreatsRoomNoiseAsSound() {
+        var monitor = RecordingSilenceMonitor()
+        monitor.reset(now: 0)
+        let delay = RecordingSilenceMonitor.warningDelay
+        // 安静房间的底噪（约 -60 dBFS）不算无声。
+        for second in stride(from: 1.0, through: delay * 2, by: 1.0) {
+            XCTAssertEqual(monitor.evaluate(peak: 0.001, now: second), .none)
+        }
+    }
+
+    func testSilenceMonitorRearmsAfterSoundResumes() {
+        var monitor = RecordingSilenceMonitor()
+        monitor.reset(now: 0)
+        let delay = RecordingSilenceMonitor.warningDelay
+
+        XCTAssertEqual(monitor.evaluate(peak: 0, now: delay), .silenceDetected)
+        XCTAssertEqual(monitor.evaluate(peak: 0.5, now: delay + 1), .soundResumed)
+        XCTAssertEqual(monitor.evaluate(peak: 0, now: delay * 2), .none, "恢复后重新计时")
+        XCTAssertEqual(monitor.evaluate(peak: 0, now: delay * 2 + 1), .silenceDetected)
+    }
+
+    func testSilenceMonitorResetClearsPendingSilence() {
+        var monitor = RecordingSilenceMonitor()
+        monitor.reset(now: 0)
+        let delay = RecordingSilenceMonitor.warningDelay
+        // 暂停后继续会重置：暂停前的静音时长不累计。
+        XCTAssertEqual(monitor.evaluate(peak: 0, now: delay - 1), .none)
+        monitor.reset(now: delay + 600)
+        XCTAssertEqual(monitor.evaluate(peak: 0, now: delay + 601), .none)
+    }
 }

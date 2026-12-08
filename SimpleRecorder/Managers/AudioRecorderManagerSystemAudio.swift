@@ -75,6 +75,13 @@ extension AudioRecorderManager {
             audioEngine.connect(
                 inputNode, to: recordingMixer, fromBus: 0, toBus: 0, format: micFormat)
             inputNode.volume = 1.0
+            // 只读电平，用于静音告警。format 传 nil 让 tap 跟随节点自身格式，
+            // 不与硬件格式协商冲突。清理路径已统一移除输入节点上的 tap。
+            inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) {
+                [weak self] buffer, _ in
+                guard let self = self, self.isRecording, buffer.frameLength > 0 else { return }
+                self.noteMonitoredAudioPeak(of: buffer)
+            }
         }
 
         // 4. 启动系统音频采集。如果只是启动期重建 AVAudioEngine，

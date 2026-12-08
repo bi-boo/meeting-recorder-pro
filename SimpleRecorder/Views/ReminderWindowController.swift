@@ -476,6 +476,28 @@ class ReminderWindowController: NSObject {
         }
     }
 
+    /// 录音持续无声的提醒（非阻塞，录音不中断）
+    func showRecordingSilenceNotification(message: String) {
+        presentStatusNotificationOrQueue(logDescription: "静音告警通知") { [weak self] in
+            guard let self = self else { return }
+            LogManager.shared.info("显示静音告警通知（非阻塞）")
+            self.presentStatusWindow(
+                RecordingStartFailedView(
+                    title: "没有录到声音",
+                    systemImage: "speaker.slash.fill",
+                    tint: .orange,
+                    message: message,
+                    onDismiss: { [weak self] in
+                        self?.dismissReminder()
+                        self?.showNextQueuedTimerReminder()
+                    }
+                ),
+                height: 165,
+                autoDismissAfter: 120
+            )
+        }
+    }
+
     /// 自动录音计划需要用户重新确认的通知（非阻塞，可直接打开设置）
     func showTimerTasksNeedReauthorizationNotification(count: Int) {
         presentStatusNotificationOrQueue(logDescription: "定时任务重新确认通知") { [weak self] in
@@ -801,16 +823,19 @@ struct RecordingRestartedView: View {
 // MARK: - 录音未能开始通知视图（非阻塞）
 
 struct RecordingStartFailedView: View {
+    var title = "录音未能开始"
+    var systemImage = "xmark.octagon.fill"
+    var tint = Color.red
     let message: String
     let onDismiss: () -> Void
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(systemName: "xmark.octagon.fill")
+            Image(systemName: systemImage)
                 .font(.system(size: 24))
-                .foregroundColor(.red)
+                .foregroundColor(tint)
 
-            Text("录音未能开始")
+            Text(title)
                 .font(.system(size: 14, weight: .semibold))
 
             Text(message)

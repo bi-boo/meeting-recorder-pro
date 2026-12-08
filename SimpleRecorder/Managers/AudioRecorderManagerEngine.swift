@@ -10,6 +10,7 @@
 //
 
 import AVFoundation
+import Accelerate
 import AppKit
 import CoreMedia
 import Foundation
@@ -614,6 +615,8 @@ extension AudioRecorderManager {
                 return
             }
 
+            self.checkRecordingSilence()
+
             // 【日志统计】每 30 秒记录一次录音状态
             if currentTime - self.lastStatsLogTime >= 30.0 {
                 self.lastStatsLogTime = currentTime
@@ -644,6 +647,53 @@ extension AudioRecorderManager {
                 ? nil : capturedSystemAudioFrameCount.withLock { $0 },
             now: ProcessInfo.processInfo.systemUptime
         )
+        monitoredAudioPeak.withLock { $0 = 0 }
+        silenceMonitor.reset(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    // MARK: - 静音告警
+
+    /// 记录被监测音频的峰值。读不到浮点采样时按“有声音”处理，宁可漏报也不误报。
+    func noteMonitoredAudioPeak(of buffer: AVAudioPCMBuffer) {
+        var peak: Float = 1
+        if let channels = buffer.floatChannelData {
+            peak = 0
+            for channel in 0..<Int(buffer.format.channelCount) {
+                var channelPeak: Float = 0
+                vDSP_maxmgv(
+                    channels[channel], buffer.stride, &channelPeak,
+                    vDSP_Length(buffer.frameLength))
+                peak = max(peak, channelPeak)
+            }
+        }
+        monitoredAudioPeak.withLock { $0 = max($0, peak) }
+    }
+
+    /// 混合模式只看麦克风这一路：没有人播放声音时系统声音本来就是静音。
+    /// 其余模式看写入文件的混音输出。
+    func checkRecordingSilence() {
+        guard recordingState == .recording else { return }
+        let peak = monitoredAudioPeak.withLock { value -> Float in
+            let current = value
+            value = 0
+            return current
+        }
+        switch silenceMonitor.evaluate(peak: peak, now: ProcessInfo.processInfo.systemUptime) {
+        case .none:
+            break
+        case .soundResumed:
+            LogManager.shared.info("静音告警解除 | 重新录到声音")
+        case .silenceDetected:
+            let seconds = Int(RecordingSilenceMonitor.warningDelay)
+            LogManager.shared.warning(
+                "静音告警 | 音源: \(currentAudioSource.displayName), 已连续 \(seconds) 秒没有录到声音")
+            let message = currentAudioSource == .systemAudio
+                ? "已连续 1 分钟没有录到系统声音。如果此刻确实没有声音在播放，可以忽略。录音仍在继续。"
+                : "麦克风已连续 1 分钟没有声音，请检查麦克风是否被静音或选错了设备。录音仍在继续。"
+            DispatchQueue.main.async { [weak self] in
+                self?.notificationController.showRecordingSilenceNotification(message: message)
+            }
+        }
     }
 
     /// 独立输入或系统声音断流时 SourceNode 仍输出静音，必须分别检查各路输入帧，不能只看混音帧。
@@ -949,6 +999,9 @@ extension AudioRecorderManager {
 
     func enqueueMicrophoneAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0 else { return }
+        if currentAudioSource == .both {
+            noteMonitoredAudioPeak(of: buffer)
+        }
 
         microphoneAudioQueueLock.lock()
         microphoneAudioBufferQueue.append(buffer)
@@ -1064,6 +1117,7 @@ extension AudioRecorderManager {
 
     func installRecordingTap() {
         let format = recordingMixer.outputFormat(forBus: 0)
+        let monitorsMixedOutput = currentAudioSource != .both
         recordingMixer.installTap(onBus: 0, bufferSize: 2048, format: format) {
             [weak self] buffer, time in
             // 【关键修复】移除 isPaused 检查
@@ -1096,6 +1150,9 @@ extension AudioRecorderManager {
             }
 
             if buffer.frameLength > 0 {
+                if monitorsMixedOutput {
+                    self.noteMonitoredAudioPeak(of: buffer)
+                }
                 self.incrementTotalFrameCount()
                 self.processAudioBufferWithPTS(buffer, pts: pts)
             }
